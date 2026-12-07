@@ -1,0 +1,27 @@
+[package]
+name = "curiorec-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Screen and window capture plus cursor sampling for CurioRec"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+log = { workspace = true }
+image = { workspace = true }
+fast_image_resize = "6.2"
+jpeg-encoder = "0.7"
+base64 = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+curiorec-effects = { workspace = true }
+xcap = "0.9.11"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }

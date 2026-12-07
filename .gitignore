@@ -1,0 +1,10 @@
+node_modules/
+dist/
+dist-ssr/
+target/
+engine/target/
+*.log
+.DS_Store
+_ref_effectcraft/
+.screenshots/
+.trae-html-share-packages/

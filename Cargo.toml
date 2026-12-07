@@ -1,0 +1,54 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "src-tauri"]
+exclude = ["engine"]
+
+# JPEG encode/resize runs on the capture hot path; keep the image crate optimised even in dev.
+[profile.dev.package.image]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.fast_image_resize]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.jpeg-encoder]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["CurioRec contributors"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+log = "0.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+base64 = "0.23"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+
+# CurioRec crates
+curiorec-capture = { path = "crates/curiorec-capture" }
+curiorec-effects = { path = "crates/curiorec-effects" }
+curiorec-adapter = { path = "crates/curiorec-adapter" }
+
+# Upstream FilmCraft (engine/) crates, consumed through the adapter only.
+filmcraft-project = { path = "engine/crates/project" }
+filmcraft-time = { path = "engine/crates/time" }
+filmcraft-geom = { path = "engine/crates/geom" }
+filmcraft-media = { path = "engine/crates/media" }
+filmcraft-format = { path = "engine/crates/format" }
+filmcraft-color = { path = "engine/crates/color" }

@@ -1,0 +1,9 @@
+[package]
+name = "curiorec-effects"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Auto zoom/pan and cursor overlay effects for CurioRec"
+
+[dependencies]
+serde = { workspace = true }
