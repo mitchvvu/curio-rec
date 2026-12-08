@@ -21,7 +21,58 @@ fn setup_app<R: tauri::Runtime>(
         export: export::shared(),
     };
     app.manage(state);
+
+    // The window is declared with `create: false` so it can be built here with the extra
+    // WebView2 arguments that make `getDisplayMedia` skip its picker.
+    let window_config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == "main")
+        .cloned();
+    if let Some(window_config) = window_config {
+        #[allow(unused_mut)]
+        let mut builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &window_config)?;
+        #[cfg(windows)]
+        {
+            builder = builder.additional_browser_args(&screen_capture_browser_args());
+        }
+        builder.build()?;
+    }
     Ok(())
+}
+
+/// Makes WebView2's `getDisplayMedia` auto-select a capture source instead of showing the
+/// "choose what to share" picker.
+///
+/// Chromium only auto-selects when the switch value is a substring of the source name, and those
+/// names are localized. `屏幕` matches both `整个屏幕` and `屏幕 1` (whole desktop and individual
+/// monitors) on Chinese Windows; English keeps the documented `Entire screen`. The
+/// `msWebOOUI`/`msPdfOOUI`/`msSmartScreenProtection` features are repeats of wry's defaults, which
+/// this switch string replaces.
+fn screen_capture_browser_args() -> String {
+    const WRY_DEFAULT_FEATURES: &str =
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
+    let source = if ui_language_is_chinese() {
+        "屏幕"
+    } else {
+        "Entire screen"
+    };
+    format!(
+        "{WRY_DEFAULT_FEATURES} --auto-select-desktop-capture-source=\"{source}\" --use-fake-ui-for-media-stream"
+    )
+}
+
+/// The low 10 bits of a Windows LANGID are the primary language id; 0x04 is Chinese.
+#[cfg(windows)]
+fn ui_language_is_chinese() -> bool {
+    unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() & 0x03ff == 0x04 }
+}
+
+#[cfg(not(windows))]
+fn ui_language_is_chinese() -> bool {
+    false
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
