@@ -265,6 +265,7 @@ impl Recorder {
             fps: self.config.fps,
             started_at: self.started_at.clone(),
             duration_ms,
+            video: None,
             frames: shared.frames.clone(),
             cursor: shared.cursor.clone(),
             auto_zoom: self.config.auto_zoom.clone(),
@@ -628,7 +629,7 @@ fn spawn_cursor(
     })
 }
 
-fn resize_rgba(image: &RgbaImage, width: u32, height: u32) -> Result<Vec<u8>> {
+pub(crate) fn resize_rgba(image: &RgbaImage, width: u32, height: u32) -> Result<Vec<u8>> {
     let source = fast_image_resize::images::Image::from_vec_u8(
         image.width(),
         image.height(),

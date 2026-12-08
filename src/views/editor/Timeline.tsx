@@ -173,7 +173,7 @@ export function Timeline({
             <div className="screen-clip" style={{ left: `${trimLeft}%`, width: `${trimWidth}%` }}>
               <span className="screen-clip-stripes" />
               <span className="clip-name">{localizedTitle(meta.title, t("record.titlePrefix"))}</span>
-              <span className="clip-detail">{meta.frames.length || "—"} frames · {meta.fps} fps</span>
+              <span className="clip-detail">{meta.video ? "MP4" : `${meta.frames.length} frames`} · {meta.fps} fps</span>
               <button
                 type="button"
                 className="trim-handle trim-in"

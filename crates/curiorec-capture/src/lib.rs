@@ -12,15 +12,19 @@ use thiserror::Error;
 pub mod camera;
 pub mod cursor;
 pub mod microphone;
+pub mod native_video;
 pub mod recorder;
 pub mod render;
+pub mod session;
 pub mod sources;
 pub mod srt;
 pub mod web;
 
 pub use camera::{CameraCapture, CameraRecorder};
 pub use microphone::{MicrophoneCapture, MicrophoneRecorder};
+pub use native_video::{VideoFile, VideoFileConfig, VideoFileRecorder};
 pub use recorder::{Recorder, RecorderStatus, RecordingConfig};
+pub use session::NativeSession;
 pub use sources::{CaptureSource, SourceKind};
 pub use srt::SubtitleCue;
 pub use web::{WebRecorder, WebRecordingConfig};
@@ -74,6 +78,11 @@ pub struct RecordingMeta {
     pub fps: u32,
     pub started_at: String,
     pub duration_ms: u64,
+    /// Screen video file (relative to the recording dir, e.g. `screen.mp4`).
+    /// Native recordings keep the video and leave `frames` empty; legacy
+    /// recordings have a frame sequence and no `video`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<String>,
     pub frames: Vec<CapturedFrame>,
     pub cursor: Vec<curiorec_effects::CursorSample>,
     pub auto_zoom: curiorec_effects::AutoZoomConfig,
@@ -101,6 +110,11 @@ pub struct RecordingMeta {
 }
 
 impl RecordingMeta {
+    /// True for recordings stored as a single video file instead of frames.
+    pub fn is_video(&self) -> bool {
+        self.video.is_some() && self.frames.is_empty()
+    }
+
     /// The cover frame the UI shows in the library and the editor.
     pub fn preview_file(&self) -> Option<&str> {
         let (start, _) = self.frame_range();
@@ -178,7 +192,13 @@ impl From<&RecordingMeta> for RecordingSummary {
                 .unwrap_or(meta.duration_ms),
             frame_count: {
                 let (start, end) = meta.frame_range();
-                end.saturating_sub(start)
+                let saved = end.saturating_sub(start);
+                if saved == 0 {
+                    ((meta.duration_ms as f64 / 1000.0) * f64::from(meta.fps.max(1))).round()
+                        as usize
+                } else {
+                    saved
+                }
             },
             started_at: meta.started_at.clone(),
             project_path: meta.project_path.clone(),
@@ -228,6 +248,13 @@ pub fn list_recordings(root: &std::path::Path) -> Result<Vec<RecordingSummary>> 
                     .to_string_lossy()
                     .to_string()
             });
+            if summary.preview_path.is_none() {
+                // Video recordings keep a poster next to the movie instead of frames.
+                let poster = entry.path().join("preview.jpg");
+                if poster.exists() {
+                    summary.preview_path = Some(poster.to_string_lossy().to_string());
+                }
+            }
             if summary.project_path.is_none() {
                 let project = entry.path().join(format!("CurioRec-{}.fcproj", meta.id));
                 if project.exists() {

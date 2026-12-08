@@ -17,13 +17,14 @@ fn setup_app<R: tauri::Runtime>(
     let state: AppState = AppState {
         recorder: Mutex::new(None),
         web_recorder: Mutex::new(None),
+        native_recorder: Mutex::new(None),
         recordings_dir: recordings,
         export: export::shared(),
     };
     app.manage(state);
 
     // The window is declared with `create: false` so it can be built here with the extra
-    // WebView2 arguments that make `getDisplayMedia` skip its picker.
+    // WebView2 arguments wry normally passes, which `additional_browser_args` replaces.
     let window_config = app
         .config()
         .app
@@ -43,36 +44,12 @@ fn setup_app<R: tauri::Runtime>(
     Ok(())
 }
 
-/// Makes WebView2's `getDisplayMedia` auto-select a capture source instead of showing the
-/// "choose what to share" picker.
-///
-/// Chromium only auto-selects when the switch value is a substring of the source name, and those
-/// names are localized. `屏幕` matches both `整个屏幕` and `屏幕 1` (whole desktop and individual
-/// monitors) on Chinese Windows; English keeps the documented `Entire screen`. The
-/// `msWebOOUI`/`msPdfOOUI`/`msSmartScreenProtection` features are repeats of wry's defaults, which
-/// this switch string replaces.
+/// Keeps wry's default WebView2 features when `additional_browser_args` overrides the flag
+/// string. `getDisplayMedia` is left to show WebView2's own source picker so the user can pick
+/// the exact monitor; `--auto-select-desktop-capture-source` always grabs the first source whose
+/// name matches, which ignores the in-app monitor selection.
 fn screen_capture_browser_args() -> String {
-    const WRY_DEFAULT_FEATURES: &str =
-        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
-    let source = if ui_language_is_chinese() {
-        "屏幕"
-    } else {
-        "Entire screen"
-    };
-    format!(
-        "{WRY_DEFAULT_FEATURES} --auto-select-desktop-capture-source=\"{source}\" --use-fake-ui-for-media-stream"
-    )
-}
-
-/// The low 10 bits of a Windows LANGID are the primary language id; 0x04 is Chinese.
-#[cfg(windows)]
-fn ui_language_is_chinese() -> bool {
-    unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() & 0x03ff == 0x04 }
-}
-
-#[cfg(not(windows))]
-fn ui_language_is_chinese() -> bool {
-    false
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection".to_string()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -89,6 +66,9 @@ pub fn run() {
             commands::list_cameras,
             commands::list_microphones,
             commands::start_recording,
+            commands::start_native_recording,
+            commands::stop_native_recording,
+            commands::abort_native_recording,
             commands::recording_status,
             commands::stop_recording,
             commands::start_web_recording,

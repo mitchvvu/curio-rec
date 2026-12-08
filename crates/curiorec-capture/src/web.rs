@@ -298,6 +298,7 @@ impl WebRecorder {
             fps: self.fps,
             started_at: self.started_at.clone(),
             duration_ms,
+            video: None,
             frames,
             cursor,
             auto_zoom: self.auto_zoom.clone(),

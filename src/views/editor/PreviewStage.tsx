@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import {
   assetUrl,
   frameUrl,
@@ -21,16 +21,21 @@ export function PreviewStage({
   playing,
   subtitles,
   onTogglePlay,
+  onVideoTime,
 }: {
   detail: RecordingDetail;
   timeMs: number;
   playing: boolean;
   subtitles?: SubtitleCue[];
   onTogglePlay: () => void;
+  /** Reported while a native recording plays, so the timeline follows the movie. */
+  onVideoTime?: (ms: number) => void;
 }) {
   const { t } = useI18n();
   const { meta } = detail;
   const holder = useRef<HTMLDivElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const seekClock = useRef(0);
   const [box, setBox] = useState({ width: 0, height: 0, left: 0, top: 0 });
 
   useLayoutEffect(() => {
@@ -70,6 +75,77 @@ export function PreviewStage({
   );
   const frame = [...meta.frames].reverse().find((candidate) => candidate.tMs <= timeMs) ?? meta.frames[0];
   const source = frame ? frameUrl(detail, frame.file) : assetUrl(detail.previewFrame);
+  // Native recordings store one movie instead of a frame sequence.
+  const videoSrc = meta.video ? assetUrl(joinPath(detail.dir, meta.video)) : "";
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    if (playing) {
+      void video.play().catch(() => undefined);
+    } else {
+      video.pause();
+      // Pausing snaps to the UI clock once; playback itself is never seeked.
+      const target = Math.max(0, timeMs / 1000);
+      if (Math.abs(video.currentTime - target) > 0.08) {
+        try {
+          video.currentTime = target;
+        } catch {
+          // Metadata is not ready yet; onLoadedMetadata applies the seek.
+        }
+      }
+    }
+    seekClock.current = timeMs;
+  }, [playing, videoSrc]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || !videoSrc) return;
+    // The editor clock ticks every animation frame; seeking on each tick would
+    // restart the decoder and turn playback into a slideshow. Only react to
+    // real jumps (timeline scrubbing) and to scrubbing while paused.
+    const jumped = Math.abs(timeMs - seekClock.current) > 600;
+    seekClock.current = timeMs;
+    if (playing && !jumped) return;
+    const target = Math.max(0, timeMs / 1000);
+    if (Math.abs(video.currentTime - target) > 0.08) {
+      try {
+        video.currentTime = target;
+      } catch {
+        // Ignore until metadata arrives.
+      }
+    }
+  }, [timeMs, videoSrc, playing]);
+
+  useEffect(() => {
+    if (!playing || !videoSrc || !onVideoTime) return;
+    const video = videoRef.current;
+    if (!video) return;
+    let cancelled = false;
+    let raf = 0;
+    const report = () => {
+      if (!cancelled) onVideoTime(video.currentTime * 1000);
+    };
+    if (typeof video.requestVideoFrameCallback === "function") {
+      const loop = () => {
+        if (cancelled) return;
+        report();
+        video.requestVideoFrameCallback(loop);
+      };
+      loop();
+    } else {
+      const loop = () => {
+        if (cancelled) return;
+        report();
+        raf = requestAnimationFrame(loop);
+      };
+      loop();
+    }
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+    };
+  }, [playing, videoSrc, onVideoTime]);
   const transform = `translate(${-camera.zoom * (camera.centerX - 0.5) * 100}%, ${-camera.zoom * (camera.centerY - 0.5) * 100}%) scale(${camera.zoom})`;
 
   const background = meta.background ?? DEFAULT_BACKGROUND;
@@ -176,7 +252,22 @@ export function PreviewStage({
           )}
           <div className="stage-content" style={contentStyle}>
           <div className="stage-transform" style={{ transform }}>
-            {source ? (
+            {videoSrc ? (
+              <video
+                ref={videoRef}
+                className="stage-image"
+                src={videoSrc}
+                muted
+                playsInline
+                preload="auto"
+                onLoadedMetadata={(event) => {
+                  event.currentTarget.currentTime = Math.max(0, timeMs / 1000);
+                }}
+                onEnded={(event) => {
+                  onVideoTime?.(event.currentTarget.duration * 1000);
+                }}
+              />
+            ) : source ? (
               <img className="stage-image" src={source} alt={t("editor.preview")} draggable={false} />
             ) : (
               <div className="stage-demo">

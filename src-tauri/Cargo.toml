@@ -21,6 +21,3 @@ base64 = { workspace = true }
 curiorec-capture = { workspace = true }
 curiorec-effects = { workspace = true }
 curiorec-adapter = { workspace = true }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Globalization"] }

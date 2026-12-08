@@ -6,8 +6,8 @@ use serde::Serialize;
 use tauri::State;
 
 use curiorec_capture::{
-    CaptureSource, ClipTrim, Recorder, RecorderStatus, RecordingConfig, RecordingMeta,
-    RecordingSummary, SubtitleCue, WebRecorder, WebRecordingConfig,
+    CaptureSource, ClipTrim, NativeSession, Recorder, RecorderStatus, RecordingConfig,
+    RecordingMeta, RecordingSummary, SubtitleCue, WebRecorder, WebRecordingConfig,
 };
 use curiorec_effects::{
     AutoZoomConfig, BackgroundConfig, CameraOverlayConfig, CursorOverlayConfig, ZoomSegment,
@@ -18,6 +18,7 @@ use crate::export::{self, ExportStatus, SharedExport};
 pub struct AppState {
     pub recorder: Mutex<Option<Recorder>>,
     pub web_recorder: Mutex<Option<WebRecorder>>,
+    pub native_recorder: Mutex<Option<NativeSession>>,
     pub recordings_dir: PathBuf,
     pub export: SharedExport,
 }
@@ -53,6 +54,15 @@ fn lock_web_recorder(state: &AppState) -> std::sync::MutexGuard<'_, Option<WebRe
         .unwrap_or_else(|e| e.into_inner())
 }
 
+fn lock_native_recorder(
+    state: &AppState,
+) -> std::sync::MutexGuard<'_, Option<NativeSession>> {
+    state
+        .native_recorder
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 fn safe_id(id: &str) -> Result<(), String> {
     if id.is_empty()
         || id.len() > 64
@@ -71,18 +81,21 @@ fn recording_dir(state: &AppState, id: &str) -> Result<PathBuf, String> {
 }
 
 fn detail(dir: &Path, meta: RecordingMeta) -> RecordingDetail {
-    let preview_frame = meta.frames.first().map(|frame| {
-        dir.join("frames")
-            .join(&frame.file)
-            .to_string_lossy()
-            .to_string()
-    });
+    let preview_frame = meta
+        .frames
+        .first()
+        .map(|frame| dir.join("frames").join(&frame.file))
+        .or_else(|| {
+            let poster = dir.join("preview.jpg");
+            poster.exists().then_some(poster)
+        })
+        .map(|path| path.to_string_lossy().to_string());
     let project_path = meta.project_path.clone().or_else(|| {
-        Some(
+        (!meta.frames.is_empty()).then(|| {
             dir.join(format!("CurioRec-{}.fcproj", meta.id))
                 .to_string_lossy()
-                .to_string(),
-        )
+                .to_string()
+        })
     });
     let zoom_segments = curiorec_adapter::zoom_segments(&meta);
     RecordingDetail {
@@ -155,6 +168,9 @@ pub fn start_recording(
     if lock_web_recorder(&state).is_some() {
         return Err("a recording is already running".into());
     }
+    if lock_native_recorder(&state).is_some() {
+        return Err("a recording is already running".into());
+    }
     let mut config = RecordingConfig::new(source_id, state.recordings_dir.clone());
     config.fps = fps.clamp(1, 120);
     config.capture_cursor = capture_cursor;
@@ -177,8 +193,80 @@ pub fn start_recording(
 }
 
 #[tauri::command]
+pub fn start_native_recording(
+    state: State<'_, AppState>,
+    source_id: String,
+    fps: u32,
+    capture_cursor: bool,
+    auto_zoom: Option<AutoZoomConfig>,
+    cursor_overlay: Option<CursorOverlayConfig>,
+    camera: Option<String>,
+    microphone: Option<String>,
+) -> Result<RecorderStatus, String> {
+    if lock_recorder(&state)
+        .as_ref()
+        .is_some_and(|recorder| recorder.status().recording)
+    {
+        return Err("a recording is already running".into());
+    }
+    if lock_web_recorder(&state).is_some() || lock_native_recorder(&state).is_some() {
+        return Err("a recording is already running".into());
+    }
+    let mut config = RecordingConfig::new(source_id, state.recordings_dir.clone());
+    config.fps = fps.clamp(1, 60);
+    config.capture_cursor = capture_cursor;
+    if let Some(auto_zoom) = auto_zoom {
+        config.auto_zoom = auto_zoom;
+    }
+    if let Some(cursor_overlay) = cursor_overlay {
+        config.cursor_overlay = cursor_overlay;
+    }
+    config.camera = camera
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty());
+    config.microphone = microphone
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty());
+
+    let session = NativeSession::start(config).map_err(|error| error.to_string())?;
+    let status = session.status();
+    *lock_native_recorder(&state) = Some(session);
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn stop_native_recording(
+    state: State<'_, AppState>,
+) -> Result<RecordingDetail, String> {
+    let session = lock_native_recorder(&state)
+        .take()
+        .ok_or_else(|| "no native recording is running".to_string())?;
+    let recordings_dir = state.recordings_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let meta = session.stop().map_err(|error| error.to_string())?;
+        persist_recording(meta, &recordings_dir)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub fn abort_native_recording(state: State<'_, AppState>) -> Result<(), String> {
+    let session = lock_native_recorder(&state)
+        .take()
+        .ok_or_else(|| "no native recording is running".to_string())?;
+    session.abort();
+    Ok(())
+}
+
+#[tauri::command]
 pub fn recording_status(state: State<'_, AppState>) -> RecorderStatus {
     if let Some(status) = lock_recorder(&state).as_ref().map(Recorder::status) {
+        if status.recording {
+            return status;
+        }
+    }
+    if let Some(status) = lock_native_recorder(&state).as_ref().map(NativeSession::status) {
         if status.recording {
             return status;
         }
@@ -220,6 +308,9 @@ pub fn start_web_recording(
         return Err("a recording is already running".into());
     }
     if lock_web_recorder(&state).is_some() {
+        return Err("a recording is already running".into());
+    }
+    if lock_native_recorder(&state).is_some() {
         return Err("a recording is already running".into());
     }
 
@@ -345,10 +436,16 @@ fn persist_recording(
     recordings_dir: &Path,
 ) -> Result<RecordingDetail, String> {
     let dir = recordings_dir.join(&meta.id);
-    let project =
-        curiorec_adapter::write_project(&meta, &dir).map_err(|error| error.to_string())?;
+    // The FilmCraft project is an image-sequence document, so video recordings
+    // (native MP4) only get the sidecar; the editor reads the movie directly.
+    if meta.frames.is_empty() {
+        meta.project_path = None;
+    } else {
+        let project =
+            curiorec_adapter::write_project(&meta, &dir).map_err(|error| error.to_string())?;
+        meta.project_path = Some(project.to_string_lossy().to_string());
+    }
     curiorec_adapter::sidecar_json(&meta, &dir).map_err(|error| error.to_string())?;
-    meta.project_path = Some(project.to_string_lossy().to_string());
     curiorec_capture::write_meta(&dir, &meta).map_err(|error| error.to_string())?;
     Ok(detail(&dir, meta))
 }
@@ -511,9 +608,14 @@ pub fn export_recording_srt(state: State<'_, AppState>, id: String) -> Result<St
 
 fn rebuild(dir: &Path, meta: &mut RecordingMeta) -> Result<RecordingDetail, String> {
     curiorec_capture::write_meta(dir, meta).map_err(|error| error.to_string())?;
-    let project = curiorec_adapter::write_project(meta, dir).map_err(|error| error.to_string())?;
+    if meta.frames.is_empty() {
+        meta.project_path = None;
+    } else {
+        let project =
+            curiorec_adapter::write_project(meta, dir).map_err(|error| error.to_string())?;
+        meta.project_path = Some(project.to_string_lossy().to_string());
+    }
     curiorec_adapter::sidecar_json(meta, dir).map_err(|error| error.to_string())?;
-    meta.project_path = Some(project.to_string_lossy().to_string());
     curiorec_capture::write_meta(dir, meta).map_err(|error| error.to_string())?;
     Ok(detail(dir, meta.clone()))
 }

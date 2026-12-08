@@ -9,17 +9,14 @@ import {
   listMicrophones,
   listSources,
   recordingStatus,
+  startNativeRecording,
   startRecording,
+  stopNativeRecording,
   stopRecording,
   type CaptureSource,
   type RecorderStatus,
   type RecordingDetail,
 } from "../lib/api";
-import {
-  acquireDisplayStream,
-  startWebRecording,
-  type WebRecordingSession,
-} from "../lib/webCapture";
 import { formatTimer } from "../lib/format";
 import { useI18n } from "../i18n";
 import { Icon } from "../components/Icons";
@@ -77,10 +74,6 @@ export function RecordView({
   const [status, setStatus] = useState<RecorderStatus>(idleStatus);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [liveStream, setLiveStream] = useState<MediaStream | null>(null);
-  const previewRef = useRef<HTMLVideoElement>(null);
-  const pendingStreamRef = useRef<MediaStream | null>(null);
-  const sessionRef = useRef<WebRecordingSession | null>(null);
   const finishingRef = useRef(false);
 
   const load = async () => {
@@ -142,26 +135,6 @@ export function RecordView({
     };
   }, [status.recording]);
 
-  useEffect(() => {
-    const video = previewRef.current;
-    if (video && liveStream) {
-      video.srcObject = liveStream;
-      void video.play().catch(() => undefined);
-    }
-    return () => {
-      if (video) video.srcObject = null;
-    };
-  }, [liveStream, status.recording]);
-
-  useEffect(() => {
-    return () => {
-      pendingStreamRef.current?.getTracks().forEach((track) => track.stop());
-      pendingStreamRef.current = null;
-      void sessionRef.current?.abort();
-      sessionRef.current = null;
-    };
-  }, []);
-
   const filtered = useMemo(() => sources.filter((source) => source.kind === tab), [sources, tab]);
   const selected = sources.find((source) => source.id === selectedId) ?? null;
   const preview = assetUrl(status.previewPath);
@@ -172,9 +145,13 @@ export function RecordView({
     setSelectedId(first?.id ?? null);
   };
 
-  const startNow = async (streamArg?: MediaStream) => {
+  const startNow = async () => {
     if (!selected) {
       setError(t("record.chooseSource"));
+      return;
+    }
+    if (selected.kind === "window") {
+      setError(t("record.windowNativeUnsupported"));
       return;
     }
     if (cameraEnabled && !cameraDevice) {
@@ -190,50 +167,22 @@ export function RecordView({
     setOptionsOpen(false);
     setDelayMenu(false);
 
-    if (!isDesktop) {
-      try {
-        const next = await startRecording({
-          sourceId: selected.id,
-          fps,
-          captureCursor,
-          autoZoom: { ...DEFAULT_AUTO_ZOOM, enabled: autoZoom, targetZoom },
-          cursorOverlay: { ...DEFAULT_CURSOR_OVERLAY, enabled: cursorOverlay },
-          camera: cameraEnabled ? cameraDevice : null,
-          microphone: micEnabled ? micDevice : null,
-        });
-        setStatus(next);
-        onRecordingChange(true);
-      } catch (cause) {
-        setError(cause instanceof Error ? cause.message : String(cause));
-      } finally {
-        setBusy(false);
-      }
-      return;
-    }
-
-    let stream = streamArg ?? pendingStreamRef.current;
-    pendingStreamRef.current = null;
+    const options = {
+      sourceId: selected.id,
+      fps,
+      captureCursor,
+      autoZoom: { ...DEFAULT_AUTO_ZOOM, enabled: autoZoom, targetZoom },
+      cursorOverlay: { ...DEFAULT_CURSOR_OVERLAY, enabled: cursorOverlay },
+      camera: cameraEnabled ? cameraDevice : null,
+      microphone: micEnabled ? micDevice : null,
+    };
     try {
-      if (!stream) stream = await acquireDisplayStream(fps);
-      const session = await startWebRecording(stream, {
-        source: selected,
-        fps,
-        captureCursor,
-        autoZoom: { ...DEFAULT_AUTO_ZOOM, enabled: autoZoom, targetZoom },
-        cursorOverlay: { ...DEFAULT_CURSOR_OVERLAY, enabled: cursorOverlay },
-        camera: cameraEnabled ? cameraDevice : null,
-        microphone: micEnabled ? micDevice : null,
-      });
-      sessionRef.current = session;
-      setLiveStream(stream);
-      setStatus(session.startStatus);
+      const next = isDesktop
+        ? await startNativeRecording(options)
+        : await startRecording(options);
+      setStatus(next);
       onRecordingChange(true);
-      session.onEnded(() => {
-        if (sessionRef.current === session) void finish();
-      });
     } catch (cause) {
-      stream?.getTracks().forEach((track) => track.stop());
-      setLiveStream(null);
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       setBusy(false);
@@ -257,36 +206,18 @@ export function RecordView({
     setDelayMenu(false);
     setOptionsOpen(false);
 
-    if (!isDesktop) {
-      if (delay > 0) setCountdownLeft(delay);
-      else await startNow();
+    if (delay > 0) {
+      setCountdownLeft(delay);
       return;
     }
-
-    // getDisplayMedia needs a user gesture, so acquire the stream before a delayed countdown.
-    setBusy(true);
-    try {
-      const stream = await acquireDisplayStream(fps);
-      pendingStreamRef.current = stream;
-      setLiveStream(stream);
-      if (delay > 0) setCountdownLeft(delay);
-      else await startNow(stream);
-    } catch (cause) {
-      pendingStreamRef.current?.getTracks().forEach((track) => track.stop());
-      pendingStreamRef.current = null;
-      setLiveStream(null);
-      setBusy(false);
-      setError(cause instanceof Error ? cause.message : String(cause));
-    }
+    await startNow();
   };
 
   useEffect(() => {
     if (countdownLeft === null) return;
     if (countdownLeft <= 0) {
       setCountdownLeft(null);
-      const stream = pendingStreamRef.current;
-      pendingStreamRef.current = null;
-      void startNow(stream ?? undefined);
+      void startNow();
       return;
     }
     const timer = window.setTimeout(() => setCountdownLeft(countdownLeft - 1), 1000);
@@ -295,22 +226,16 @@ export function RecordView({
 
   const cancelCountdown = () => {
     setCountdownLeft(null);
-    pendingStreamRef.current?.getTracks().forEach((track) => track.stop());
-    pendingStreamRef.current = null;
-    setLiveStream(null);
     setBusy(false);
   };
 
   async function finish() {
     if (finishingRef.current) return;
-    const session = sessionRef.current;
     finishingRef.current = true;
     setBusy(true);
     setError(null);
     try {
-      const detail = session ? await session.finish() : await stopRecording();
-      sessionRef.current = null;
-      setLiveStream(null);
+      const detail = isDesktop ? await stopNativeRecording() : await stopRecording();
       setStatus(idleStatus);
       onRecordingChange(false);
       onRecorded(detail);
@@ -359,9 +284,7 @@ export function RecordView({
           {status.recording ? (
             <div className="live-capture">
               <div className="live-capture-frame">
-                {liveStream ? (
-                  <video ref={previewRef} autoPlay muted playsInline />
-                ) : preview ? (
+                {preview ? (
                   <img src={preview} alt={t("editor.preview")} />
                 ) : (
                   <div className="stage-placeholder">
@@ -484,7 +407,7 @@ export function RecordView({
               </div>
             )}
             <p className="capture-hint">{t("record.hint")}</p>
-            {isDesktop && <p className="capture-hint">{t("record.webPickerHint")}</p>}
+            {isDesktop && <p className="capture-hint">{t("record.nativeHint")}</p>}
           </div>
 
           <div className="tip-card">

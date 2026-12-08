@@ -7,7 +7,15 @@ export default defineConfig({
   server: {
     port: 1420,
     strictPort: true,
-    watch: { ignored: ["**/src-tauri/**", "**/engine/**", "**/crates/**"] },
+    watch: {
+      ignored: [
+        "**/src-tauri/**",
+        "**/engine/**",
+        "**/crates/**",
+        "**/target/**",
+        "**/.git/**",
+      ],
+    },
   },
   envPrefix: ["VITE_", "TAURI_"],
   build: {

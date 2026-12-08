@@ -124,6 +124,8 @@ export interface RecordingMeta {
   fps: number;
   startedAt: string;
   durationMs: number;
+  /** Native recordings keep a single screen video file and no frames. */
+  video?: string | null;
   frames: CapturedFrame[];
   cursor: CursorSample[];
   autoZoom: AutoZoomConfig;
@@ -321,6 +323,35 @@ export async function startRecording(options: {
 export async function recordingStatus(): Promise<RecorderStatus> {
   if (!isDesktop) return demoStatus();
   return invoke<RecorderStatus>("recording_status");
+}
+
+export async function startNativeRecording(options: {
+  sourceId: string;
+  fps: number;
+  captureCursor: boolean;
+  autoZoom: AutoZoomConfig;
+  cursorOverlay: CursorOverlayConfig;
+  camera?: string | null;
+  microphone?: string | null;
+}): Promise<RecorderStatus> {
+  if (!isDesktop) {
+    demoStartedAt = Date.now();
+    return demoStatus();
+  }
+  return invoke<RecorderStatus>("start_native_recording", {
+    sourceId: options.sourceId,
+    fps: options.fps,
+    captureCursor: options.captureCursor,
+    autoZoom: options.autoZoom,
+    cursorOverlay: options.cursorOverlay,
+    camera: options.camera ?? null,
+    microphone: options.microphone ?? null,
+  });
+}
+
+export async function stopNativeRecording(): Promise<RecordingDetail> {
+  if (!isDesktop) return stopRecording();
+  return invoke<RecordingDetail>("stop_native_recording");
 }
 
 export async function stopRecording(): Promise<RecordingDetail> {

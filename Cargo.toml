@@ -19,6 +19,14 @@ opt-level = 3
 debug-assertions = false
 overflow-checks = false
 
+# xcap walks every captured pixel to convert BGRA to RGBA (8.3M pixels on a 4K
+# display). Unoptimised that alone takes tens of milliseconds per frame, so the
+# native recorder would drop to a slideshow in `tauri dev`.
+[profile.dev.package.xcap]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
 [profile.dev.package.jpeg-encoder]
 opt-level = 3
 debug-assertions = false

@@ -89,6 +89,11 @@ fn run(
 
     match format {
         "fcproj" => {
+            if meta.is_video() {
+                return Err(
+                    "MP4 录制没有帧序列，无法导出 FilmCraft 工程；请改导出 MP4。".into(),
+                );
+            }
             update(shared, |state| {
                 state.message = "Writing FilmCraft project…".into()
             });
@@ -100,6 +105,11 @@ fn run(
             Ok(output)
         }
         "otio" => {
+            if meta.is_video() {
+                return Err(
+                    "MP4 录制没有帧序列，无法导出 OTIO 图像序列时间线；请改导出 MP4。".into(),
+                );
+            }
             update(shared, |state| {
                 state.message = "Writing OTIO timeline…".into()
             });
@@ -143,6 +153,59 @@ fn run(
 }
 
 fn encode_video(
+    meta: &RecordingMeta,
+    recording_dir: &Path,
+    exports_dir: &Path,
+    base: &str,
+    format: &str,
+    include_effects: bool,
+    burn_subtitles: bool,
+    shared: &SharedExport,
+) -> Result<PathBuf, String> {
+    if meta.is_video() {
+        if include_effects {
+            // Zoom/cursor rendering still works on frames; extract them for the
+            // duration of this export only, then delete them again.
+            let frames = extract_video_frames(meta, recording_dir, shared)?;
+            let mut with_frames = meta.clone();
+            with_frames.frames = frames;
+            with_frames.video = None;
+            let result = encode_video_frames(
+                &with_frames,
+                recording_dir,
+                exports_dir,
+                base,
+                format,
+                true,
+                burn_subtitles,
+                shared,
+            );
+            let _ = std::fs::remove_dir_all(recording_dir.join("frames"));
+            return result;
+        }
+        return encode_video_file(
+            meta,
+            recording_dir,
+            exports_dir,
+            base,
+            format,
+            burn_subtitles,
+            shared,
+        );
+    }
+    encode_video_frames(
+        meta,
+        recording_dir,
+        exports_dir,
+        base,
+        format,
+        include_effects,
+        burn_subtitles,
+        shared,
+    )
+}
+
+fn encode_video_frames(
     meta: &RecordingMeta,
     recording_dir: &Path,
     exports_dir: &Path,
@@ -274,6 +337,134 @@ fn encode_video(
     command.arg(&output);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
+    let result = run_ffmpeg(&mut command, duration_ms, shared);
+
+    if let Some(dir) = rendered_dir {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    if let Some(name) = subtitle_file {
+        let _ = std::fs::remove_file(exports_dir.join(name));
+    }
+    result?;
+    Ok(output)
+}
+
+/// Encode straight from the native screen movie: trim, subtitles and the
+/// microphone track, no intermediate frames.
+fn encode_video_file(
+    meta: &RecordingMeta,
+    recording_dir: &Path,
+    exports_dir: &Path,
+    base: &str,
+    format: &str,
+    burn_subtitles: bool,
+    shared: &SharedExport,
+) -> Result<PathBuf, String> {
+    let video = meta
+        .video
+        .as_deref()
+        .ok_or_else(|| "this recording has no video file".to_string())?;
+    let source = recording_dir.join(video);
+    if !source.exists() {
+        return Err(format!("the screen video is missing: {}", source.display()));
+    }
+    let (trim_start, trim_end) = meta.trim_bounds();
+    let duration_ms = trim_end.saturating_sub(trim_start).max(1);
+    let extension = if format == "mov" { "mov" } else { format };
+    let output = exports_dir.join(format!("{base}.{extension}"));
+
+    let subtitle_file = if burn_subtitles && !meta.subtitles.is_empty() {
+        let name = "curio-subtitles.srt";
+        let body = curiorec_capture::srt::format_srt(&meta.subtitles, -(trim_start as i64));
+        std::fs::write(exports_dir.join(name), body).map_err(|error| error.to_string())?;
+        Some(name)
+    } else {
+        None
+    };
+
+    update(shared, |state| {
+        state.message = "Encoding video…".into();
+        state.progress = state.progress.max(10.0);
+    });
+
+    let mut command = Command::new("ffmpeg");
+    command.current_dir(exports_dir);
+    command
+        .arg("-y")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-progress")
+        .arg("pipe:1")
+        .arg("-nostats")
+        .args(["-ss", &format!("{:.3}", trim_start as f64 / 1000.0)])
+        .arg("-i")
+        .arg(&source);
+
+    let microphone = if format != "gif" {
+        meta.microphone
+            .as_ref()
+            .filter(|capture| recording_dir.join(&capture.file).exists())
+    } else {
+        None
+    };
+    if let Some(capture) = microphone {
+        command.arg("-i").arg(recording_dir.join(&capture.file));
+    }
+    // Output option, so it must come after every input.
+    command
+        .args(["-t", &format!("{:.3}", duration_ms as f64 / 1000.0)]);
+
+    if format == "gif" {
+        let mut filters = format!("fps={},scale=960:-1:flags=lanczos", meta.fps.max(1));
+        if let Some(name) = subtitle_file {
+            filters.push_str(&format!(",subtitles={name}"));
+        }
+        filters.push_str(",split[a][b];[a]palettegen[p];[b][p]paletteuse");
+        command.arg("-vf").arg(filters);
+        command.arg("-loop").arg("0");
+    } else {
+        if let Some(name) = subtitle_file {
+            command.arg("-vf").arg(format!("subtitles={name}"));
+        }
+        command
+            .arg("-c:v")
+            .arg("libx264")
+            .arg("-preset")
+            .arg("medium")
+            .arg("-crf")
+            .arg("20")
+            .arg("-pix_fmt")
+            .arg("yuv420p")
+            .arg("-movflags")
+            .arg("+faststart");
+        if microphone.is_some() {
+            command
+                .arg("-map")
+                .arg("0:v:0")
+                .arg("-map")
+                .arg("1:a:0")
+                .arg("-c:a")
+                .arg("aac")
+                .arg("-b:a")
+                .arg("160k");
+        }
+    }
+    command.arg(&output);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let result = run_ffmpeg(&mut command, duration_ms as f64, shared);
+    if let Some(name) = subtitle_file {
+        let _ = std::fs::remove_file(exports_dir.join(name));
+    }
+    result?;
+    Ok(output)
+}
+
+fn run_ffmpeg(
+    command: &mut Command,
+    duration_ms: f64,
+    shared: &SharedExport,
+) -> Result<(), String> {
     let mut child = command.spawn().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             "ffmpeg was not found in PATH; install ffmpeg to export video".to_string()
@@ -293,26 +484,84 @@ fn encode_video(
             }
         }
     }
-    let output_result = child.wait().map_err(|error| error.to_string())?;
+    let status = child.wait().map_err(|error| error.to_string())?;
     let mut stderr = String::new();
     if let Some(mut stream) = child.stderr.take() {
         use std::io::Read;
         let _ = stream.read_to_string(&mut stderr);
     }
-    if let Some(dir) = rendered_dir {
-        let _ = std::fs::remove_dir_all(dir);
-    }
-    if let Some(name) = subtitle_file {
-        let _ = std::fs::remove_file(exports_dir.join(name));
-    }
-    if !output_result.success() {
+    if !status.success() {
         return Err(format!(
             "ffmpeg failed: {}",
             stderr.trim().lines().last().unwrap_or("unknown error")
         ));
     }
     update(shared, |state| state.progress = 100.0);
-    Ok(output)
+    Ok(())
+}
+
+/// Decode the movie back into a temporary JPEG sequence for zoom/cursor
+/// rendering. Removed as soon as the export finishes.
+fn extract_video_frames(
+    meta: &RecordingMeta,
+    recording_dir: &Path,
+    shared: &SharedExport,
+) -> Result<Vec<curiorec_capture::CapturedFrame>, String> {
+    let video = meta
+        .video
+        .as_deref()
+        .ok_or_else(|| "this recording has no video file".to_string())?;
+    let source = recording_dir.join(video);
+    let frames_dir = recording_dir.join("frames");
+    let _ = std::fs::remove_dir_all(&frames_dir);
+    std::fs::create_dir_all(&frames_dir).map_err(|error| error.to_string())?;
+    update(shared, |state| {
+        state.message = "Preparing frames for effects…".into();
+        state.progress = 2.0;
+    });
+
+    let mut command = Command::new("ffmpeg");
+    command
+        .arg("-y")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-i")
+        .arg(&source)
+        .args(["-vf", &format!("fps={}", meta.fps.max(1))])
+        .args(["-q:v", "4", "-start_number", "0"])
+        .arg(frames_dir.join("frame_%06d.jpg"));
+    let status = command
+        .status()
+        .map_err(|error| format!("ffmpeg could not extract frames: {error}"))?;
+    if !status.success() {
+        return Err("ffmpeg could not extract frames from the recording".into());
+    }
+
+    let fps = meta.fps.max(1) as f64;
+    let mut frames = Vec::new();
+    for entry in std::fs::read_dir(&frames_dir)
+        .map_err(|error| error.to_string())?
+        .flatten()
+    {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(number) = name
+            .strip_prefix("frame_")
+            .and_then(|rest| rest.strip_suffix(".jpg"))
+            .and_then(|digits| digits.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        frames.push(curiorec_capture::CapturedFrame {
+            index: number,
+            t_ms: ((f64::from(number) * 1000.0) / fps).round() as u64,
+            file: name,
+        });
+    }
+    frames.sort_by_key(|frame| frame.index);
+    if frames.is_empty() {
+        return Err("the recording produced no frames".into());
+    }
+    Ok(frames)
 }
 
 fn otio_json(meta: &RecordingMeta, recording_dir: &Path) -> Result<serde_json::Value, String> {

@@ -84,6 +84,9 @@ export function EditorView({
 
   useEffect(() => {
     if (!playing) return;
+    // Native recordings drive the clock from the <video> element itself, so the
+    // playhead cannot drift from what is on screen.
+    if (detail.meta.video) return;
     let frame = 0;
     let previous = performance.now();
     const tick = (now: number) => {
@@ -101,7 +104,14 @@ export function EditorView({
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  }, [playing, trim.endMs]);
+  }, [playing, trim.endMs, detail.meta.video]);
+
+  useEffect(() => {
+    if (playing && timeMs >= trim.endMs) {
+      setPlaying(false);
+      setTimeMs(trim.endMs);
+    }
+  }, [playing, timeMs, trim.endMs]);
 
   const toggle = useCallback(() => {
     setPlaying((current) => {
@@ -334,6 +344,7 @@ export function EditorView({
             playing={playing}
             subtitles={subtitles}
             onTogglePlay={toggle}
+            onVideoTime={setTimeMs}
           />
           <div className="transport">
             <button type="button" className="transport-play" onClick={toggle} aria-label={playing ? "Pause" : "Play"}>
