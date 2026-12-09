@@ -95,8 +95,7 @@ impl MicrophoneRecorder {
             }
             let detail = message
                 .lines()
-                .filter(|line| !line.trim().is_empty())
-                .next_back()
+                .rfind(|line| !line.trim().is_empty())
                 .unwrap_or("the microphone could not be opened");
             return Err(CaptureError::Backend(format!(
                 "cannot start microphone `{device}` (ffmpeg exited with {status}): {detail}"
@@ -122,7 +121,9 @@ impl MicrophoneRecorder {
     pub fn stop(mut self) -> Option<MicrophoneCapture> {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let bytes = std::fs::metadata(&self.pcm).map(|meta| meta.len()).unwrap_or(0);
+        let bytes = std::fs::metadata(&self.pcm)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
         if bytes == 0 {
             let _ = std::fs::remove_file(&self.pcm);
             return None;
@@ -185,7 +186,7 @@ mod tests {
 
     #[test]
     fn wraps_raw_pcm_with_a_wav_header() {
-        let dir = std::env::temp_dir().join("curiorec-mic-test");
+        let dir = crate::scratch_dir("curiorec-mic-test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let pcm = dir.join("input.pcm");

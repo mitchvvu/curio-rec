@@ -198,8 +198,18 @@ mod tests {
     #[test]
     fn formats_with_an_offset_and_drops_negative_ranges() {
         let cues = vec![
-            SubtitleCue { id: 2, start_ms: 5_000, end_ms: 7_250, text: "Later".into() },
-            SubtitleCue { id: 1, start_ms: 1_000, end_ms: 900, text: "Invalid".into() },
+            SubtitleCue {
+                id: 2,
+                start_ms: 5_000,
+                end_ms: 7_250,
+                text: "Later".into(),
+            },
+            SubtitleCue {
+                id: 1,
+                start_ms: 1_000,
+                end_ms: 900,
+                text: "Invalid".into(),
+            },
         ];
         let srt = format_srt(&cues, -2_000);
         assert_eq!(srt, "1\n00:00:03,000 --> 00:00:05,250\nLater\n\n");

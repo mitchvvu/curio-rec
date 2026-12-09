@@ -81,7 +81,9 @@ fn parse_devices(text: &str, kind: &str) -> Vec<String> {
         if !line.contains(kind) {
             continue;
         }
-        let Some(start) = line.find('"') else { continue };
+        let Some(start) = line.find('"') else {
+            continue;
+        };
         let rest = &line[start + 1..];
         let Some(end) = rest.find('"') else { continue };
         let name = rest[..end].trim();
@@ -163,8 +165,7 @@ impl CameraRecorder {
             }
             let detail = message
                 .lines()
-                .filter(|line| !line.trim().is_empty())
-                .next_back()
+                .rfind(|line| !line.trim().is_empty())
                 .unwrap_or("the camera could not be opened");
             return Err(CaptureError::Backend(format!(
                 "cannot start camera `{device}` (ffmpeg exited with {status}): {detail}"

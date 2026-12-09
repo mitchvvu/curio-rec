@@ -35,6 +35,8 @@ pub struct RecordingConfig {
     pub camera: Option<String>,
     /// DirectShow microphone name; `None` records without a microphone track.
     pub microphone: Option<String>,
+    /// Record what the machine plays (WASAPI loopback on Windows, ScreenCaptureKit audio on macOS).
+    pub system_audio: bool,
 }
 
 impl RecordingConfig {
@@ -50,6 +52,7 @@ impl RecordingConfig {
             max_width: 1_920,
             camera: None,
             microphone: None,
+            system_audio: false,
         }
     }
 }
@@ -143,12 +146,14 @@ impl Recorder {
             None
         };
 
-        let camera = match config.camera.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
+        let camera = match config
+            .camera
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
             Some(device) => {
-                let started = shared
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .started;
+                let started = shared.lock().unwrap_or_else(|e| e.into_inner()).started;
                 match CameraRecorder::start(device, &dir, started) {
                     Ok(camera) => Some(camera),
                     Err(error) => {
@@ -174,10 +179,7 @@ impl Recorder {
             .filter(|name| !name.is_empty())
         {
             Some(device) => {
-                let started = shared
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .started;
+                let started = shared.lock().unwrap_or_else(|e| e.into_inner()).started;
                 match MicrophoneRecorder::start(device, &dir, started) {
                     Ok(microphone) => Some(microphone),
                     Err(error) => {
@@ -265,13 +267,15 @@ impl Recorder {
             fps: self.config.fps,
             started_at: self.started_at.clone(),
             duration_ms,
+            video_offset_ms: 0,
             video: None,
             frames: shared.frames.clone(),
             cursor: shared.cursor.clone(),
-            auto_zoom: self.config.auto_zoom.clone(),
-            cursor_overlay: self.config.cursor_overlay.clone(),
+            auto_zoom: self.config.auto_zoom,
+            cursor_overlay: self.config.cursor_overlay,
             camera,
             microphone,
+            system_audio: None,
             camera_overlay: curiorec_effects::CameraOverlayConfig::default(),
             background: curiorec_effects::BackgroundConfig::default(),
             subtitles: Vec::new(),
@@ -303,6 +307,10 @@ impl Drop for Recorder {
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "legacy JPEG-frame recorder; each argument is a distinct capture setting"
+)]
 fn spawn_capture(
     source_id: String,
     fps: u32,
@@ -506,6 +514,10 @@ impl FrameWriter {
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "legacy JPEG-frame recorder; each argument is a distinct capture setting"
+)]
 fn run_monitor_stream(
     monitor: xcap::Monitor,
     fps: u32,
@@ -563,6 +575,10 @@ fn run_monitor_stream(
     true
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "legacy JPEG-frame recorder; each argument is a distinct capture setting"
+)]
 fn poll_capture(
     handle: SourceHandle,
     fps: u32,
@@ -693,8 +709,10 @@ mod tests {
 
     #[test]
     fn slow_capture_is_padded_to_a_constant_rate() {
-        let dir =
-            std::env::temp_dir().join(format!("curiorec-writer-{}", uuid::Uuid::new_v4().simple()));
+        let dir = crate::scratch_dir(&format!(
+            "curiorec-writer-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
         std::fs::create_dir_all(dir.join("frames")).unwrap();
         let shared = Arc::new(Mutex::new(Shared {
             running: true,

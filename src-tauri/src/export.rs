@@ -16,6 +16,8 @@ pub struct ExportStatus {
     pub message: String,
     pub output_path: Option<String>,
     pub error: Option<String>,
+    /// Notes the exporter wants to surface (for example interchange warnings).
+    pub notes: Vec<String>,
 }
 
 pub type SharedExport = Arc<Mutex<ExportStatus>>;
@@ -47,6 +49,7 @@ pub fn start(
             message: "Preparing export…".into(),
             output_path: None,
             error: None,
+            notes: Vec::new(),
         };
     });
     std::thread::spawn(move || {
@@ -89,11 +92,6 @@ fn run(
 
     match format {
         "fcproj" => {
-            if meta.is_video() {
-                return Err(
-                    "MP4 录制没有帧序列，无法导出 FilmCraft 工程；请改导出 MP4。".into(),
-                );
-            }
             update(shared, |state| {
                 state.message = "Writing FilmCraft project…".into()
             });
@@ -102,6 +100,20 @@ fn run(
             let output = exports_dir.join(format!("{base}.fcproj"));
             std::fs::copy(&project, &output).map_err(|error| error.to_string())?;
             update(shared, |state| state.progress = 100.0);
+            Ok(output)
+        }
+        "xml" => {
+            update(shared, |state| {
+                state.message = "Writing Final Cut Pro 7 XML…".into()
+            });
+            let exported = curiorec_adapter::export_fcp7(meta, recording_dir)
+                .map_err(|error| error.to_string())?;
+            let output = exports_dir.join(format!("{base}.xml"));
+            std::fs::write(&output, exported.bytes).map_err(|error| error.to_string())?;
+            update(shared, |state| {
+                state.progress = 100.0;
+                state.notes = exported.warnings;
+            });
             Ok(output)
         }
         "otio" => {
@@ -128,8 +140,7 @@ fn run(
                 state.message = "Writing SRT subtitles…".into()
             });
             let (trim_start, _) = meta.trim_bounds();
-            let body =
-                curiorec_capture::srt::format_srt(&meta.subtitles, -(trim_start as i64));
+            let body = curiorec_capture::srt::format_srt(&meta.subtitles, -(trim_start as i64));
             if body.trim().is_empty() {
                 return Err("this recording has no subtitles".into());
             }
@@ -152,6 +163,10 @@ fn run(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal encoder stage; grouping the arguments would only add a struct"
+)]
 fn encode_video(
     meta: &RecordingMeta,
     recording_dir: &Path,
@@ -205,6 +220,10 @@ fn encode_video(
     )
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal encoder stage; grouping the arguments would only add a struct"
+)]
 fn encode_video_frames(
     meta: &RecordingMeta,
     recording_dir: &Path,
@@ -278,27 +297,15 @@ fn encode_video_frames(
     }
     command.arg("-i").arg(&pattern);
     command.arg("-frames:v").arg(frame_count.to_string());
-    let microphone = if format != "gif" {
-        meta.microphone
-            .as_ref()
-            .filter(|capture| recording_dir.join(&capture.file).exists())
-    } else {
-        None
-    };
-    if let Some(capture) = microphone {
-        let (trim_start, _) = meta.trim_bounds();
-        if trim_start > 0 {
-            command
-                .arg("-ss")
-                .arg(format!("{:.3}", trim_start as f64 / 1000.0));
-        }
-        command.arg("-i").arg(recording_dir.join(&capture.file));
+    let audio = audio_inputs(meta, recording_dir, format);
+    for input in &audio {
+        command.arg("-i").arg(&input.path);
     }
+    // Output option, so it must come after every input.
+    command.args(["-t", &format!("{:.3}", duration_ms / 1000.0)]);
+
     if format == "gif" {
-        let mut filters = format!(
-            "fps={},scale=960:-1:flags=lanczos",
-            meta.fps.max(1)
-        );
+        let mut filters = format!("fps={},scale=960:-1:flags=lanczos", meta.fps.max(1));
         if let Some(name) = subtitle_file {
             filters.push_str(&format!(",subtitles={name}"));
         }
@@ -306,8 +313,22 @@ fn encode_video_frames(
         command.arg("-vf").arg(filters);
         command.arg("-loop").arg("0");
     } else {
+        let mut graph = String::new();
         if let Some(name) = subtitle_file {
-            command.arg("-vf").arg(format!("subtitles={name}"));
+            push_chain(&mut graph, &format!("[0:v]subtitles={name}[vout]"));
+        }
+        let audio_label = audio_graph(&mut graph, &audio);
+        if !graph.is_empty() {
+            command.arg("-filter_complex").arg(&graph);
+        }
+        if subtitle_file.is_some() {
+            command.args(["-map", "[vout]"]);
+        } else {
+            command.args(["-map", "0:v:0"]);
+        }
+        if let Some(label) = audio_label {
+            command.args(["-map", &format!("[{label}]")]);
+            command.args(["-c:a", "aac", "-b:a", "160k"]);
         }
         command
             .arg("-c:v")
@@ -320,19 +341,6 @@ fn encode_video_frames(
             .arg("yuv420p")
             .arg("-movflags")
             .arg("+faststart");
-        if microphone.is_some() {
-            command
-                .arg("-map")
-                .arg("0:v:0")
-                .arg("-map")
-                .arg("1:a:0")
-                .arg("-c:a")
-                .arg("aac")
-                .arg("-b:a")
-                .arg("160k")
-                .arg("-t")
-                .arg(format!("{:.3}", duration_ms / 1000.0));
-        }
     }
     command.arg(&output);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -400,19 +408,12 @@ fn encode_video_file(
         .arg("-i")
         .arg(&source);
 
-    let microphone = if format != "gif" {
-        meta.microphone
-            .as_ref()
-            .filter(|capture| recording_dir.join(&capture.file).exists())
-    } else {
-        None
-    };
-    if let Some(capture) = microphone {
-        command.arg("-i").arg(recording_dir.join(&capture.file));
+    let audio = audio_inputs(meta, recording_dir, format);
+    for input in &audio {
+        command.arg("-i").arg(&input.path);
     }
     // Output option, so it must come after every input.
-    command
-        .args(["-t", &format!("{:.3}", duration_ms as f64 / 1000.0)]);
+    command.args(["-t", &format!("{:.3}", duration_ms as f64 / 1000.0)]);
 
     if format == "gif" {
         let mut filters = format!("fps={},scale=960:-1:flags=lanczos", meta.fps.max(1));
@@ -423,8 +424,22 @@ fn encode_video_file(
         command.arg("-vf").arg(filters);
         command.arg("-loop").arg("0");
     } else {
+        let mut graph = String::new();
         if let Some(name) = subtitle_file {
-            command.arg("-vf").arg(format!("subtitles={name}"));
+            push_chain(&mut graph, &format!("[0:v]subtitles={name}[vout]"));
+        }
+        let audio_label = audio_graph(&mut graph, &audio);
+        if !graph.is_empty() {
+            command.arg("-filter_complex").arg(&graph);
+        }
+        if subtitle_file.is_some() {
+            command.args(["-map", "[vout]"]);
+        } else {
+            command.args(["-map", "0:v:0"]);
+        }
+        if let Some(label) = audio_label {
+            command.args(["-map", &format!("[{label}]")]);
+            command.args(["-c:a", "aac", "-b:a", "160k"]);
         }
         command
             .arg("-c:v")
@@ -437,17 +452,6 @@ fn encode_video_file(
             .arg("yuv420p")
             .arg("-movflags")
             .arg("+faststart");
-        if microphone.is_some() {
-            command
-                .arg("-map")
-                .arg("0:v:0")
-                .arg("-map")
-                .arg("1:a:0")
-                .arg("-c:a")
-                .arg("aac")
-                .arg("-b:a")
-                .arg("160k");
-        }
     }
     command.arg(&output);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -476,11 +480,11 @@ fn run_ffmpeg(
     if let Some(stdout) = child.stdout.take() {
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(Result::ok) {
-            if let Some(value) = line.strip_prefix("out_time_ms=") {
-                if let Ok(micros) = value.trim().parse::<f64>() {
-                    let ratio = (micros / 1000.0 / duration_ms).clamp(0.0, 1.0) as f32;
-                    update(shared, |state| state.progress = 80.0 + ratio * 19.0);
-                }
+            if let Some(value) = line.strip_prefix("out_time_ms=")
+                && let Ok(micros) = value.trim().parse::<f64>()
+            {
+                let ratio = (micros / 1000.0 / duration_ms).clamp(0.0, 1.0) as f32;
+                update(shared, |state| state.progress = 80.0 + ratio * 19.0);
             }
         }
     }
@@ -575,9 +579,9 @@ fn otio_json(meta: &RecordingMeta, recording_dir: &Path) -> Result<serde_json::V
     );
     let markers: Vec<serde_json::Value> = curiorec_adapter::zoom_segments(meta)
         .into_iter()
-        .filter_map(|segment| {
+        .map(|segment| {
             let start = segment.start_ms.saturating_sub(trim_start);
-            Some(json!({
+            json!({
                 "OTIO_SCHEMA": "Marker.2",
                 "name": format!("Zoom {:.2}x", segment.zoom),
                 "color": "ORANGE",
@@ -587,7 +591,7 @@ fn otio_json(meta: &RecordingMeta, recording_dir: &Path) -> Result<serde_json::V
                     "duration": {"OTIO_SCHEMA": "RationalTime.1", "rate": rate, "value": 0.0}
                 },
                 "metadata": {"curiorec": {"centerX": segment.center_x, "centerY": segment.center_y, "zoom": segment.zoom}}
-            }))
+            })
         })
         .collect();
 
@@ -638,6 +642,106 @@ fn recording_dir_join(base: &Path, part: &str) -> PathBuf {
     base.join(part)
 }
 
+/// One audio file that should end up in the exported mix.
+struct AudioInput {
+    path: PathBuf,
+    /// Where to start reading the file so the trim's in-point lines up with the picture.
+    source_in_ms: u64,
+    /// How long the track waits before it starts on the timeline.
+    delay_ms: u64,
+}
+
+/// The microphone and system-audio tracks that exist on disk, in input order (1, 2, …).
+fn audio_inputs(meta: &RecordingMeta, recording_dir: &Path, format: &str) -> Vec<AudioInput> {
+    if format == "gif" {
+        return Vec::new();
+    }
+    let (trim_start, _) = meta.trim_bounds();
+    let mut inputs = Vec::new();
+    if let Some(capture) = meta
+        .microphone
+        .as_ref()
+        .filter(|capture| recording_dir.join(&capture.file).exists())
+    {
+        let (source_in_ms, delay_ms) =
+            audio_window(meta.video_offset_ms, trim_start, capture.offset_ms);
+        inputs.push(AudioInput {
+            path: recording_dir.join(&capture.file),
+            source_in_ms,
+            delay_ms,
+        });
+    }
+    if let Some(capture) = meta
+        .system_audio
+        .as_ref()
+        .filter(|capture| recording_dir.join(&capture.file).exists())
+    {
+        let (source_in_ms, delay_ms) =
+            audio_window(meta.video_offset_ms, trim_start, capture.offset_ms);
+        inputs.push(AudioInput {
+            path: recording_dir.join(&capture.file),
+            source_in_ms,
+            delay_ms,
+        });
+    }
+    inputs
+}
+
+/// Split the distance between a track that started at `capture_offset_ms` and the export's start
+/// (the first video frame plus the trim) into a media in-point and a timeline delay. All three times
+/// are relative to the session start.
+fn audio_window(video_offset_ms: u64, trim_start_ms: u64, capture_offset_ms: u64) -> (u64, u64) {
+    let target_ms = video_offset_ms.saturating_add(trim_start_ms);
+    if target_ms >= capture_offset_ms {
+        (target_ms - capture_offset_ms, 0)
+    } else {
+        (0, capture_offset_ms - target_ms)
+    }
+}
+
+fn push_chain(graph: &mut String, chain: &str) {
+    if !graph.is_empty() {
+        graph.push(';');
+    }
+    graph.push_str(chain);
+}
+
+/// Build the audio part of the ffmpeg filter graph and return the label to map.
+///
+/// Each track is trimmed to the recording's visible range and delayed to its own offset, then all
+/// tracks are mixed. `normalize=0` keeps the original levels instead of lowering both tracks.
+fn audio_graph(graph: &mut String, inputs: &[AudioInput]) -> Option<String> {
+    if inputs.is_empty() {
+        return None;
+    }
+    for (index, input) in inputs.iter().enumerate() {
+        let stream = index + 1;
+        let start = input.source_in_ms as f64 / 1000.0;
+        let chain = if input.delay_ms > 0 {
+            format!(
+                "[{stream}:a]atrim=start={start:.3},asetpts=PTS-STARTPTS,adelay={delay}|{delay}[a{index}]",
+                delay = input.delay_ms
+            )
+        } else {
+            format!("[{stream}:a]atrim=start={start:.3},asetpts=PTS-STARTPTS[a{index}]")
+        };
+        push_chain(graph, &chain);
+    }
+    if inputs.len() == 1 {
+        return Some("a0".into());
+    }
+    let mut mix = String::new();
+    for index in 0..inputs.len() {
+        mix.push_str(&format!("[a{index}]"));
+    }
+    mix.push_str(&format!(
+        "amix=inputs={}:duration=longest:normalize=0[aout]",
+        inputs.len()
+    ));
+    push_chain(graph, &mix);
+    Some("aout".into())
+}
+
 fn path_url(path: &Path) -> String {
     let text = path.to_string_lossy().replace('\\', "/");
     let encoded = text.replace(' ', "%20");
@@ -645,5 +749,141 @@ fn path_url(path: &Path) -> String {
         format!("file://{encoded}")
     } else {
         format!("file:///{encoded}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use curiorec_capture::{CaptureSource, SourceKind};
+    use curiorec_effects::{AutoZoomConfig, CursorOverlayConfig, CursorSample};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test-tmp")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn movie_meta() -> RecordingMeta {
+        RecordingMeta {
+            id: "xml-test".into(),
+            title: "XML test".into(),
+            source: CaptureSource {
+                id: "monitor:1".into(),
+                kind: SourceKind::Monitor,
+                title: "Display".into(),
+                app_name: None,
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                is_primary: true,
+                thumbnail: None,
+            },
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            started_at: "2026-01-01T00:00:00Z".into(),
+            duration_ms: 4_000,
+            video_offset_ms: 0,
+            video: Some("screen.mp4".into()),
+            frames: Vec::new(),
+            cursor: vec![
+                CursorSample::new(0, 0.2, 0.2),
+                CursorSample::new(400, 0.2, 0.2).with_buttons(1),
+                CursorSample::new(900, 0.21, 0.2),
+                CursorSample::new(1_400, 0.2, 0.2),
+            ],
+            auto_zoom: AutoZoomConfig::default(),
+            cursor_overlay: CursorOverlayConfig::default(),
+            camera: None,
+            microphone: None,
+            system_audio: None,
+            camera_overlay: Default::default(),
+            background: Default::default(),
+            subtitles: Vec::new(),
+            trim: None,
+            zoom_segments: None,
+            project_path: None,
+        }
+    }
+
+    #[test]
+    fn xml_export_writes_an_xmeml_document() {
+        let dir = scratch("curiorec-export-xml");
+        std::fs::write(dir.join("screen.mp4"), b"not a real movie").unwrap();
+        let shared = shared();
+        let path = run(&movie_meta(), &dir, "xml", false, false, &shared).unwrap();
+        assert_eq!(
+            path.extension().and_then(|value| value.to_str()),
+            Some("xml")
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("<xmeml"));
+        assert!(text.contains("Basic Motion"));
+        let status = shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(!status.active);
+        assert_eq!(status.progress, 100.0);
+        assert!(status.error.is_none());
+    }
+
+    #[test]
+    fn mixes_audio_tracks_with_offsets() {
+        let inputs = vec![
+            AudioInput {
+                path: "mic.wav".into(),
+                source_in_ms: 500,
+                delay_ms: 0,
+            },
+            AudioInput {
+                path: "system.wav".into(),
+                source_in_ms: 500,
+                delay_ms: 250,
+            },
+        ];
+        let mut graph = String::from("[0:v]subtitles=captions.srt[vout]");
+        let label = audio_graph(&mut graph, &inputs);
+        assert_eq!(label.as_deref(), Some("aout"));
+        assert!(graph.contains("[0:v]subtitles=captions.srt[vout];[1:a]atrim=start=0.500"));
+        assert!(graph.contains("adelay=250|250[a1]"));
+        assert!(graph.contains("[a0][a1]amix=inputs=2"));
+        assert!(graph.contains("normalize=0"));
+    }
+
+    #[test]
+    fn a_single_audio_track_needs_no_mix() {
+        let inputs = vec![AudioInput {
+            path: "mic.wav".into(),
+            source_in_ms: 0,
+            delay_ms: 0,
+        }];
+        let mut graph = String::new();
+        let label = audio_graph(&mut graph, &inputs);
+        assert_eq!(label.as_deref(), Some("a0"));
+        assert_eq!(graph, "[1:a]atrim=start=0.000,asetpts=PTS-STARTPTS[a0]");
+        assert!(!graph.contains("amix"));
+    }
+
+    #[test]
+    fn audio_window_splits_trim_and_capture_offset() {
+        // The video starts at 0, the track began 800 ms in, the export starts at 2 s.
+        assert_eq!(audio_window(0, 2_000, 800), (1_200, 0));
+        // The export starts before the track did: the track waits.
+        assert_eq!(audio_window(0, 0, 800), (0, 800));
+        assert_eq!(audio_window(0, 800, 800), (0, 0));
+        // The track began at the session start but the video only at 1.3 s: skip the pre-roll.
+        assert_eq!(audio_window(1_300, 0, 0), (1_300, 0));
+        // The track started after the video, so it waits by the difference.
+        assert_eq!(audio_window(1_300, 0, 1_500), (0, 200));
+    }
+
+    #[test]
+    fn silence_for_an_empty_list() {
+        let mut graph = String::new();
+        assert!(audio_graph(&mut graph, &[]).is_none());
+        assert!(graph.is_empty());
     }
 }

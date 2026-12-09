@@ -5,6 +5,23 @@
 > 2. 当前代码使用的 xcap 与 DXGI 是什么关系，以及 OBS 在 Windows / macOS 下录制的差异。
 >
 > 对应代码状态：HEAD 为 `748af8e`（录制改用 xcap + Rust 原生管道），历史提交 `795e1c5` 为 WebView2 `getDisplayMedia` 方案的权限修改。
+>
+> **2026-12 更新**：录制已按平台分后端 —— Windows 使用 Windows Graphics Capture（WGC），失败时降级到 DXGI/GDI；macOS 使用 ScreenCaptureKit；系统音频在 Windows 走 WASAPI loopback、在 macOS 走 ScreenCaptureKit 音频流。本文保留最初的分析作为决策背景，实际实现以 `crates/curiorec-capture/src/platform/` 为准。
+
+---
+
+## 0. 当前实现（2026-12）
+
+- 视频：
+  - Windows：`platform/windows/wgc.rs`。`GraphicsCaptureItem`（显示器或窗口）→ `Direct3D11CaptureFramePool` → staging texture → RGBA。采集时排除系统光标，光标由 CurioRec 按轨迹绘制。
+  - Windows 兜底：`platform/xcap_capture.rs`。WGC 在远程桌面/虚拟显示/部分系统上会返回 `E_NOINTERFACE`/`E_ACCESSDENIED`，此时显示器走 DXGI Desktop Duplication、窗口走 GDI，仍能录制。
+  - macOS：`platform/macos/sck_shim.m` + `sck.rs`，`SCStream` 输出 `SCStreamOutputTypeScreen` 样本，转换为 RGBA。
+  - 其他平台：`xcap_capture.rs`。
+- 系统音频：
+  - Windows：`platform/windows/wasapi.rs`，默认播放设备的 `AUDCLNT_STREAMFLAGS_LOOPBACK` 共享流，转 16-bit PCM，空闲补静音。
+  - macOS：`platform/macos/audio.rs`，第二条 `SCStream` 打开 `capturesAudio`（macOS 13+）。
+- 编码：帧流经 `native_video.rs` 交给 ffmpeg（libx264 / NVENC / AMF / QSV），恒定帧率由上一帧补齐。
+- 旧的 WebView `getDisplayMedia` 路径仍保留为 `web.rs`，但桌面端已不再依赖它。
 
 ---
 
@@ -142,15 +159,15 @@ xcap 是跨平台封装库，**Windows 后端本身就是 DXGI**。所以两者�
 
 ## 5. 对 CurioRec 的结论
 
-1. 当前 xcap 的 DXGI 路径与 OBS 的 “DXGI Desktop Duplication” 是同一底层。OBS 能在此之上实现 HDR、光标控制、零拷贝，是因为它直接持有 D3D11 纹理并接入自己的渲染/编码管线；xcap 强制回读为 `RgbaImage`，这一步是当前帧率与 CPU 的主要成本。
-2. 若后续要支持“窗口录制、系统音频、HDR、点击高亮、精确光标”，建议按平台分后端：
-   - Windows：WGC（或 DXGI + 自绘光标）
-   - macOS：ScreenCaptureKit
-   - 而不是继续在 xcap 的跨平台抽象里打补丁。
-3. 音频可参考 OBS：
-   - Windows：WASAPI loopback
-   - macOS：要求用户安装虚拟声卡，或直接使用 ScreenCaptureKit 的音频流能力。
-4. 旧 WebView `getDisplayMedia` 路径仅作为降级兜底，不应再依赖 `--auto-select-desktop-capture-source`；若保留，就要接受可能弹窗或选错屏。
+1. 旧 xcap 的 DXGI 路径与 OBS 的 “DXGI Desktop Duplication” 是同一底层。OBS 能在此之上实现 HDR、光标控制、零拷贝，是因为它直接持有 D3D11 纹理并接入自己的渲染/编码管线；xcap 强制回读为 `RgbaImage`，这一步是旧实现帧率与 CPU 的主要成本。
+2. 现已按平台分后端：
+   - Windows：WGC（显示器和窗口），并用 DXGI/GDI 兜底；光标排除后自绘
+   - macOS：ScreenCaptureKit（视频 + 音频）
+3. 音频参考 OBS：
+   - Windows：WASAPI loopback（默认播放设备）
+   - macOS：ScreenCaptureKit 的 `capturesAudio`，不再要求虚拟声卡
+4. 旧 WebView `getDisplayMedia` 路径仅作为降级兜底，不再依赖 `--auto-select-desktop-capture-source`；保留它就要接受可能弹窗或选错屏。
+5. 已知限制：WGC 在远程桌面/部分虚拟显示驱动下不可用；macOS 13+ 才有系统音频，且需要在“系统设置 ▸ 隐私与安全性 ▸ 屏幕录制”授权后重启应用。
 
 ---
 

@@ -18,3 +18,4 @@ filmcraft-geom = { workspace = true }
 filmcraft-media = { workspace = true }
 filmcraft-format = { workspace = true }
 filmcraft-color = { workspace = true }
+filmcraft-interchange = { workspace = true }

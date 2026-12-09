@@ -22,6 +22,7 @@ export type IconName =
   | "back"
   | "film"
   | "audio"
+  | "speaker"
   | "alert"
   | "refresh"
   | "chevron"
@@ -102,6 +103,12 @@ const paths: Record<IconName, ReactNode> = {
   audio: (
     <>
       <path d="M4 9.5v5M8 7v10M12 4.5v15M16 8v8M20 10v4" />
+    </>
+  ),
+  speaker: (
+    <>
+      <path d="M4 9.5h3.5L12 5.5v13L7.5 14.5H4z" />
+      <path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11" />
     </>
   ),
   alert: (

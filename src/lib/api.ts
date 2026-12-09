@@ -124,6 +124,8 @@ export interface RecordingMeta {
   fps: number;
   startedAt: string;
   durationMs: number;
+  /** Time from the session start to the first screen frame; aligns the side tracks. */
+  videoOffsetMs?: number;
   /** Native recordings keep a single screen video file and no frames. */
   video?: string | null;
   frames: CapturedFrame[];
@@ -132,6 +134,8 @@ export interface RecordingMeta {
   cursorOverlay: CursorOverlayConfig;
   camera?: CameraCapture | null;
   microphone?: MicrophoneCapture | null;
+  /** System-audio (desktop loopback) track captured beside the screen. */
+  systemAudio?: MicrophoneCapture | null;
   cameraOverlay?: CameraOverlayConfig;
   background?: BackgroundConfig;
   subtitles?: SubtitleCue[];
@@ -187,7 +191,12 @@ export interface AppInfo {
   debug: boolean;
 }
 
-export type ExportFormat = "fcproj" | "otio" | "srt" | "mp4" | "gif" | "mov";
+export interface CaptureCapabilities {
+  /** System-audio (desktop loopback) capture is available on this platform. */
+  systemAudio: boolean;
+}
+
+export type ExportFormat = "fcproj" | "otio" | "srt" | "mp4" | "gif" | "mov" | "xml";
 
 export interface ExportStatus {
   active: boolean;
@@ -195,6 +204,8 @@ export interface ExportStatus {
   message: string;
   outputPath?: string | null;
   error?: string | null;
+  /** Exporter notes, such as interchange warnings. */
+  notes?: string[];
 }
 
 export const isDesktop = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -291,6 +302,11 @@ export async function listCameras(): Promise<string[]> {
   return invoke<string[]>("list_cameras");
 }
 
+export async function getCaptureCapabilities(): Promise<CaptureCapabilities> {
+  if (!isDesktop) return { systemAudio: true };
+  return invoke<CaptureCapabilities>("capture_capabilities");
+}
+
 export async function listMicrophones(): Promise<string[]> {
   if (!isDesktop) return ["Demo Microphone"];
   return invoke<string[]>("list_microphones");
@@ -304,6 +320,7 @@ export async function startRecording(options: {
   cursorOverlay: CursorOverlayConfig;
   camera?: string | null;
   microphone?: string | null;
+  systemAudio?: boolean;
 }): Promise<RecorderStatus> {
   if (!isDesktop) {
     demoStartedAt = Date.now();
@@ -333,6 +350,7 @@ export async function startNativeRecording(options: {
   cursorOverlay: CursorOverlayConfig;
   camera?: string | null;
   microphone?: string | null;
+  systemAudio?: boolean;
 }): Promise<RecorderStatus> {
   if (!isDesktop) {
     demoStartedAt = Date.now();
@@ -346,6 +364,7 @@ export async function startNativeRecording(options: {
     cursorOverlay: options.cursorOverlay,
     camera: options.camera ?? null,
     microphone: options.microphone ?? null,
+    systemAudio: options.systemAudio ?? false,
   });
 }
 
@@ -578,6 +597,7 @@ const demoMeta: RecordingMeta = {
   fps: 30,
   startedAt: "2026-12-06T09:42:00Z",
   durationMs: 38_500,
+  videoOffsetMs: 0,
   frames: [],
   cursor: [
     { tMs: 0, x: 0.32, y: 0.4, buttons: 0 },
@@ -601,6 +621,7 @@ const demoMeta: RecordingMeta = {
     offsetMs: 0,
   },
   microphone: null,
+  systemAudio: null,
   cameraOverlay: DEFAULT_CAMERA_OVERLAY,
   background: DEFAULT_BACKGROUND,
   subtitles: [

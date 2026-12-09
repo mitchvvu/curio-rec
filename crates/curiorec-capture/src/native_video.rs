@@ -11,9 +11,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, RecvTimeoutError},
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -21,12 +20,12 @@ use std::{
 
 use image::RgbaImage;
 use serde::Serialize;
-use xcap::{Frame, VideoRecorder, VideoRecorderOptions};
 
 use crate::{
-    recorder::{output_size, resize_rgba, RecorderStatus},
-    sources::{resolve_source, SourceHandle},
     CaptureError, Result,
+    platform::VideoCapture,
+    recorder::{RecorderStatus, output_size, resize_rgba},
+    sources::resolve_source,
 };
 
 const MAX_FRAMES: u64 = 2_000_000;
@@ -91,35 +90,61 @@ pub struct VideoFileRecorder {
 
 impl VideoFileRecorder {
     pub fn start(config: VideoFileConfig) -> Result<Self> {
-        if !config.source_id.starts_with("monitor:") {
-            return Err(CaptureError::Backend(
-                "native video recording only supports monitors".into(),
-            ));
-        }
-        if let Some(parent) = config.output_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = config.output_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
         }
 
         let fps = config.fps.clamp(1, 60);
+        // The capture and the encoder are opened synchronously: this gives the session the real
+        // pixel size and the instant the movie's t=0. Doing it before the recorder returns keeps the
+        // cursor and audio tracks on that same wall clock instead of on a backend's startup time.
+        let (_, source) = resolve_source(&config.source_id)?;
+        let (video, seed_frame) = VideoCapture::start(&source, fps)?;
+        let (width, height) = (seed_frame.width, seed_frame.height);
+        let (out_width, out_height) = output_size(width, height, config.max_width);
+        let seed = fit(seed_frame.data, (width, height), (out_width, out_height))?;
+        let mut child = spawn_ffmpeg(
+            &config.output_path,
+            out_width,
+            out_height,
+            fps,
+            &config.encoder,
+        )?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| CaptureError::Backend("ffmpeg stdin is unavailable".into()))?;
+        let started = Instant::now();
+
         let shared = Arc::new(Mutex::new(Shared {
             frames: 0,
-            width: 0,
-            height: 0,
+            width: out_width,
+            height: out_height,
             preview_path: None,
             error: None,
             finished: false,
         }));
         let stop = Arc::new(AtomicBool::new(false));
-        let started = Instant::now();
 
         let thread = {
             let config = config.clone();
             let shared = shared.clone();
             let stop = stop.clone();
             std::thread::spawn(move || {
-                let outcome = run(&config, fps, started, &shared, &stop);
+                let outcome = encode(
+                    &config,
+                    fps,
+                    started,
+                    &video,
+                    seed,
+                    (out_width, out_height),
+                    stdin,
+                    child,
+                    &shared,
+                    &stop,
+                );
                 let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
                 if let Err(error) = outcome {
                     state.error = Some(error.to_string());
@@ -159,8 +184,7 @@ impl VideoFileRecorder {
         if state.frames == 0 {
             return Err(CaptureError::Backend("no frames were captured".into()));
         }
-        let duration_ms =
-            ((state.frames as f64 * 1000.0) / f64::from(self.fps)).round() as u64;
+        let duration_ms = ((state.frames as f64 * 1000.0) / f64::from(self.fps)).round() as u64;
         Ok(VideoFile {
             path: self.path.to_string_lossy().to_string(),
             width: state.width,
@@ -184,68 +208,38 @@ impl VideoFileRecorder {
     }
 }
 
-fn run(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal encoder stage; the prepared capture arguments are already grouped"
+)]
+fn encode(
     config: &VideoFileConfig,
     fps: u32,
     started: Instant,
+    video: &VideoCapture,
+    seed: Vec<u8>,
+    output: (u32, u32),
+    mut stdin: ChildStdin,
+    mut child: Child,
     shared: &Arc<Mutex<Shared>>,
     stop: &Arc<AtomicBool>,
 ) -> Result<()> {
-    let (handle, _source) = resolve_source(&config.source_id)?;
-    let SourceHandle::Monitor(monitor) = handle else {
-        return Err(CaptureError::Backend(
-            "native video recording only supports monitors".into(),
-        ));
-    };
-
-    let options = VideoRecorderOptions::default()
-        .fps(fps)
-        .captures_cursor(false);
-
-    // A still screenshot seeds the stream so the file never starts with a gap
-    // while DXGI waits for the first screen update, and it gives the real pixel
-    // size without guessing.
-    let seed = monitor
-        .capture_image()
-        .map_err(|error| CaptureError::Backend(error.to_string()))?;
-    let (width, height) = (seed.width(), seed.height());
-    let (out_width, out_height) = output_size(width, height, config.max_width);
-    let seed = fit(seed.into_raw(), (width, height), (out_width, out_height))?;
-    {
-        let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
-        state.width = out_width;
-        state.height = out_height;
-    }
-
-    let (recorder, receiver): (VideoRecorder, Receiver<Frame>) = monitor
-        .video_recorder_with_options(options)
-        .map_err(|error| CaptureError::Backend(error.to_string()))?;
-    recorder
-        .start()
-        .map_err(|error| CaptureError::Backend(error.to_string()))?;
-
-    // Frames are already resized here, so ffmpeg receives exactly `out_width`
-    // x `out_height` and only has to encode.
-    let mut child = spawn_ffmpeg(&config.output_path, out_width, out_height, fps, &config.encoder)?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| CaptureError::Backend("ffmpeg stdin is unavailable".into()))?;
-
     let pump = pump(
-        &receiver,
+        video,
         &mut stdin,
         seed,
-        (width, height),
-        (out_width, out_height),
+        output,
         fps,
         started,
         shared,
         stop,
-        config.output_path.parent().unwrap_or_else(|| Path::new(".")),
+        config
+            .output_path
+            .parent()
+            .unwrap_or_else(|| Path::new(".")),
     );
 
-    let _ = recorder.stop();
+    // Close the pipe before waiting: ffmpeg finalizes only after it reads EOF.
     drop(stdin);
 
     if let Err(error) = pump {
@@ -253,9 +247,7 @@ fn run(
         return Err(error);
     }
 
-    let status = child
-        .wait()
-        .map_err(|error| CaptureError::Io(error))?;
+    let status = child.wait().map_err(CaptureError::Io)?;
     if !status.success() {
         return Err(CaptureError::Backend(format!(
             "ffmpeg exited with status {status}; check that the encoder `{}` is available",
@@ -267,10 +259,9 @@ fn run(
 
 #[allow(clippy::too_many_arguments)]
 fn pump(
-    receiver: &Receiver<Frame>,
+    video: &VideoCapture,
     stdin: &mut ChildStdin,
     seed: Vec<u8>,
-    input: (u32, u32),
     output: (u32, u32),
     fps: u32,
     started: Instant,
@@ -288,16 +279,10 @@ fn pump(
     next_slot += 1;
 
     while !stop.load(Ordering::Relaxed) {
-        match receiver.recv_timeout(Duration::from_millis(5)) {
-            Ok(frame) => {
-                // A display mode change mid-recording would break the rawvideo
-                // pipe; keep the last good frame instead.
-                if (frame.width, frame.height) == input {
-                    last = fit(frame.raw, input, output)?;
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+        if let Some(frame) = video.recv_timeout(Duration::from_millis(5)) {
+            // A window can be resized mid-recording; resize every frame to the encoder's fixed
+            // size instead of dropping it, which keeps the pipe valid.
+            last = fit(frame.data, (frame.width, frame.height), output)?;
         }
         next_slot = fill_due(stdin, &last, next_slot, started, interval_ms, shared)?;
         if last_preview.elapsed() >= Duration::from_secs(1) {
@@ -336,7 +321,12 @@ fn publish_preview(
     let path = dir.join(format!("preview_{}.jpg", *seq % 6));
     let encoded = jpeg_encoder::Encoder::new_file(&path, 80).is_ok_and(|encoder| {
         encoder
-            .encode(&data, width as u16, height as u16, jpeg_encoder::ColorType::Rgba)
+            .encode(
+                &data,
+                width as u16,
+                height as u16,
+                jpeg_encoder::ColorType::Rgba,
+            )
             .is_ok()
     });
     if encoded {
@@ -386,11 +376,7 @@ fn fill_due(
     Ok(next_slot)
 }
 
-fn write_frame(
-    stdin: &mut ChildStdin,
-    frame: &[u8],
-    shared: &Arc<Mutex<Shared>>,
-) -> Result<()> {
+fn write_frame(stdin: &mut ChildStdin, frame: &[u8], shared: &Arc<Mutex<Shared>>) -> Result<()> {
     stdin.write_all(frame)?;
     let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
     state.frames += 1;
@@ -406,13 +392,7 @@ fn fit(raw: Vec<u8>, input: (u32, u32), output: (u32, u32)) -> Result<Vec<u8>> {
     resize_rgba(&image, output.0, output.1)
 }
 
-fn spawn_ffmpeg(
-    output: &Path,
-    width: u32,
-    height: u32,
-    fps: u32,
-    encoder: &str,
-) -> Result<Child> {
+fn spawn_ffmpeg(output: &Path, width: u32, height: u32, fps: u32, encoder: &str) -> Result<Child> {
     let mut command = Command::new("ffmpeg");
     hide_console(&mut command);
     command.args([

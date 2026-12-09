@@ -8,8 +8,8 @@
 use std::{
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
     },
     thread::JoinHandle,
     time::Instant,
@@ -18,13 +18,15 @@ use std::{
 use curiorec_effects::{AutoZoomConfig, CursorOverlayConfig, CursorSample};
 
 use crate::{
+    RecordingMeta, Result,
     camera::CameraRecorder,
     cursor::{self, PointerBounds},
     microphone::MicrophoneRecorder,
-    native_video::{write_poster, VideoFileConfig, VideoFileRecorder},
+    native_video::{VideoFileConfig, VideoFileRecorder, write_poster},
+    platform::SystemAudioRecorder,
     recorder::{RecorderStatus, RecordingConfig},
-    sources::{resolve_source, CaptureSource},
-    write_meta, RecordingMeta, Result,
+    sources::{CaptureSource, resolve_source},
+    write_meta,
 };
 
 pub struct NativeSession {
@@ -34,12 +36,15 @@ pub struct NativeSession {
     dir: PathBuf,
     started_at: String,
     fps: u32,
+    /// Milliseconds from the session start to the first screen frame.
+    video_offset_ms: u64,
     video: VideoFileRecorder,
     cursor_samples: Arc<Mutex<Vec<CursorSample>>>,
     stop: Arc<AtomicBool>,
     cursor_thread: Option<JoinHandle<()>>,
     camera: Option<CameraRecorder>,
     microphone: Option<MicrophoneRecorder>,
+    system_audio: Option<SystemAudioRecorder>,
     auto_zoom: AutoZoomConfig,
     cursor_overlay: CursorOverlayConfig,
 }
@@ -55,15 +60,32 @@ impl NativeSession {
         );
         let dir = config.output_dir.join(&id);
         std::fs::create_dir_all(&dir)?;
-        let started = Instant::now();
 
-        let video = VideoFileRecorder::start(VideoFileConfig {
+        // Side tracks start first because opening a device or an audio stream is the slow part.
+        // The screen is started last: its first frame is the movie's t=0, and `video_offset_ms`
+        // records how long after the session start that was, so audio that began earlier is trimmed
+        // rather than played early.
+        let session_started = Instant::now();
+        let mut pending = Pending::new(&dir);
+
+        if let Some(device) = device_name(config.camera.as_deref()) {
+            pending.camera = Some(CameraRecorder::start(device, &dir, session_started)?);
+        }
+        if let Some(device) = device_name(config.microphone.as_deref()) {
+            pending.microphone = Some(MicrophoneRecorder::start(device, &dir, session_started)?);
+        }
+        if config.system_audio {
+            pending.system_audio = Some(SystemAudioRecorder::start(&dir, session_started)?);
+        }
+
+        pending.video = Some(VideoFileRecorder::start(VideoFileConfig {
             source_id: config.source_id.clone(),
             output_path: dir.join("screen.mp4"),
             fps,
             max_width: config.max_width,
             encoder: encoder_name(),
-        })?;
+        })?);
+        let video_offset_ms = session_started.elapsed().as_millis() as u64;
 
         let stop = Arc::new(AtomicBool::new(false));
         let cursor_samples = Arc::new(Mutex::new(Vec::new()));
@@ -80,41 +102,7 @@ impl NativeSession {
             None
         };
 
-        let camera = match device_name(config.camera.as_deref()) {
-            Some(device) => match CameraRecorder::start(device, &dir, started) {
-                Ok(camera) => Some(camera),
-                Err(error) => {
-                    stop.store(true, Ordering::Relaxed);
-                    if let Some(handle) = cursor_thread {
-                        let _ = handle.join();
-                    }
-                    video.abort();
-                    let _ = std::fs::remove_dir_all(&dir);
-                    return Err(error);
-                }
-            },
-            None => None,
-        };
-
-        let microphone = match device_name(config.microphone.as_deref()) {
-            Some(device) => match MicrophoneRecorder::start(device, &dir, started) {
-                Ok(microphone) => Some(microphone),
-                Err(error) => {
-                    if let Some(camera) = camera {
-                        drop(CameraRecorder::stop(camera));
-                    }
-                    stop.store(true, Ordering::Relaxed);
-                    if let Some(handle) = cursor_thread {
-                        let _ = handle.join();
-                    }
-                    video.abort();
-                    let _ = std::fs::remove_dir_all(&dir);
-                    return Err(error);
-                }
-            },
-            None => None,
-        };
-
+        let (camera, microphone, system_audio, video) = pending.disarm();
         Ok(Self {
             id,
             title,
@@ -123,11 +111,13 @@ impl NativeSession {
             started_at: chrono::Utc::now().to_rfc3339(),
             fps,
             video,
+            video_offset_ms,
             cursor_samples,
             stop,
             cursor_thread,
             camera,
             microphone,
+            system_audio,
             auto_zoom: config.auto_zoom,
             cursor_overlay: config.cursor_overlay,
         })
@@ -159,6 +149,7 @@ impl NativeSession {
         let file = self.video.stop()?;
         let camera = self.camera.take().and_then(CameraRecorder::stop);
         let microphone = self.microphone.take().and_then(MicrophoneRecorder::stop);
+        let system_audio = self.system_audio.take().and_then(SystemAudioRecorder::stop);
         let cursor = self
             .cursor_samples
             .lock()
@@ -174,13 +165,15 @@ impl NativeSession {
             fps: self.fps,
             started_at: self.started_at.clone(),
             duration_ms: file.duration_ms,
+            video_offset_ms: self.video_offset_ms,
             video: Some("screen.mp4".into()),
             frames: Vec::new(),
             cursor,
-            auto_zoom: self.auto_zoom.clone(),
-            cursor_overlay: self.cursor_overlay.clone(),
+            auto_zoom: self.auto_zoom,
+            cursor_overlay: self.cursor_overlay,
             camera,
             microphone,
+            system_audio,
             camera_overlay: curiorec_effects::CameraOverlayConfig::default(),
             background: curiorec_effects::BackgroundConfig::default(),
             subtitles: Vec::new(),
@@ -209,12 +202,74 @@ impl NativeSession {
         if let Some(microphone) = self.microphone.take() {
             drop(MicrophoneRecorder::stop(microphone));
         }
+        if let Some(system_audio) = self.system_audio.take() {
+            system_audio.abort();
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
 fn device_name(name: Option<&str>) -> Option<&str> {
     name.map(str::trim).filter(|name| !name.is_empty())
+}
+
+/// Side tracks opened before the screen: if startup fails, dropping this removes the partial
+/// recording instead of leaving a half-built directory behind.
+struct Pending {
+    dir: PathBuf,
+    camera: Option<CameraRecorder>,
+    microphone: Option<MicrophoneRecorder>,
+    system_audio: Option<SystemAudioRecorder>,
+    video: Option<VideoFileRecorder>,
+}
+
+impl Pending {
+    fn new(dir: &Path) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+            camera: None,
+            microphone: None,
+            system_audio: None,
+            video: None,
+        }
+    }
+
+    fn disarm(
+        mut self,
+    ) -> (
+        Option<CameraRecorder>,
+        Option<MicrophoneRecorder>,
+        Option<SystemAudioRecorder>,
+        VideoFileRecorder,
+    ) {
+        let video = self.video.take().expect("the screen recorder was started");
+        let parts = (
+            self.camera.take(),
+            self.microphone.take(),
+            self.system_audio.take(),
+            video,
+        );
+        std::mem::forget(self);
+        parts
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if let Some(video) = self.video.take() {
+            video.abort();
+        }
+        if let Some(system_audio) = self.system_audio.take() {
+            system_audio.abort();
+        }
+        if let Some(microphone) = self.microphone.take() {
+            let _ = MicrophoneRecorder::stop(microphone);
+        }
+        if let Some(camera) = self.camera.take() {
+            let _ = CameraRecorder::stop(camera);
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 /// `CURIOREC_ENCODER` overrides the ffmpeg video encoder (`h264_nvenc`,

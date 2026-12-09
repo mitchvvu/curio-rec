@@ -48,15 +48,10 @@ fn lock_recorder(state: &AppState) -> std::sync::MutexGuard<'_, Option<Recorder>
 }
 
 fn lock_web_recorder(state: &AppState) -> std::sync::MutexGuard<'_, Option<WebRecorder>> {
-    state
-        .web_recorder
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    state.web_recorder.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn lock_native_recorder(
-    state: &AppState,
-) -> std::sync::MutexGuard<'_, Option<NativeSession>> {
+fn lock_native_recorder(state: &AppState) -> std::sync::MutexGuard<'_, Option<NativeSession>> {
     state
         .native_recorder
         .lock()
@@ -91,11 +86,10 @@ fn detail(dir: &Path, meta: RecordingMeta) -> RecordingDetail {
         })
         .map(|path| path.to_string_lossy().to_string());
     let project_path = meta.project_path.clone().or_else(|| {
-        (!meta.frames.is_empty()).then(|| {
-            dir.join(format!("CurioRec-{}.fcproj", meta.id))
-                .to_string_lossy()
-                .to_string()
-        })
+        let project = dir.join(format!("CurioRec-{}.fcproj", meta.id));
+        project
+            .exists()
+            .then(|| project.to_string_lossy().to_string())
     });
     let zoom_segments = curiorec_adapter::zoom_segments(&meta);
     RecordingDetail {
@@ -104,6 +98,19 @@ fn detail(dir: &Path, meta: RecordingMeta) -> RecordingDetail {
         project_path,
         preview_frame,
         zoom_segments,
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureCapabilities {
+    pub system_audio: bool,
+}
+
+#[tauri::command]
+pub fn capture_capabilities() -> CaptureCapabilities {
+    CaptureCapabilities {
+        system_audio: curiorec_capture::system_audio_supported(),
     }
 }
 
@@ -148,6 +155,10 @@ pub async fn list_microphones() -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Tauri commands expose each option as its own argument for the webview"
+)]
 pub fn start_recording(
     state: State<'_, AppState>,
     source_id: String,
@@ -193,7 +204,11 @@ pub fn start_recording(
 }
 
 #[tauri::command]
-pub fn start_native_recording(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Tauri commands expose each option as its own argument for the webview"
+)]
+pub async fn start_native_recording(
     state: State<'_, AppState>,
     source_id: String,
     fps: u32,
@@ -202,15 +217,19 @@ pub fn start_native_recording(
     cursor_overlay: Option<CursorOverlayConfig>,
     camera: Option<String>,
     microphone: Option<String>,
+    system_audio: Option<bool>,
 ) -> Result<RecorderStatus, String> {
-    if lock_recorder(&state)
-        .as_ref()
-        .is_some_and(|recorder| recorder.status().recording)
+    // Capture startup waits for the first frame so every track shares one clock; run it off the
+    // command thread instead of freezing the window.
     {
-        return Err("a recording is already running".into());
-    }
-    if lock_web_recorder(&state).is_some() || lock_native_recorder(&state).is_some() {
-        return Err("a recording is already running".into());
+        if lock_recorder(&state)
+            .as_ref()
+            .is_some_and(|recorder| recorder.status().recording)
+            || lock_web_recorder(&state).is_some()
+            || lock_native_recorder(&state).is_some()
+        {
+            return Err("a recording is already running".into());
+        }
     }
     let mut config = RecordingConfig::new(source_id, state.recordings_dir.clone());
     config.fps = fps.clamp(1, 60);
@@ -227,17 +246,19 @@ pub fn start_native_recording(
     config.microphone = microphone
         .map(|name| name.trim().to_string())
         .filter(|name| !name.is_empty());
+    config.system_audio = system_audio.unwrap_or(false);
 
-    let session = NativeSession::start(config).map_err(|error| error.to_string())?;
+    let session = tauri::async_runtime::spawn_blocking(move || NativeSession::start(config))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
     let status = session.status();
     *lock_native_recorder(&state) = Some(session);
     Ok(status)
 }
 
 #[tauri::command]
-pub async fn stop_native_recording(
-    state: State<'_, AppState>,
-) -> Result<RecordingDetail, String> {
+pub async fn stop_native_recording(state: State<'_, AppState>) -> Result<RecordingDetail, String> {
     let session = lock_native_recorder(&state)
         .take()
         .ok_or_else(|| "no native recording is running".to_string())?;
@@ -261,15 +282,17 @@ pub fn abort_native_recording(state: State<'_, AppState>) -> Result<(), String> 
 
 #[tauri::command]
 pub fn recording_status(state: State<'_, AppState>) -> RecorderStatus {
-    if let Some(status) = lock_recorder(&state).as_ref().map(Recorder::status) {
-        if status.recording {
-            return status;
-        }
+    if let Some(status) = lock_recorder(&state).as_ref().map(Recorder::status)
+        && status.recording
+    {
+        return status;
     }
-    if let Some(status) = lock_native_recorder(&state).as_ref().map(NativeSession::status) {
-        if status.recording {
-            return status;
-        }
+    if let Some(status) = lock_native_recorder(&state)
+        .as_ref()
+        .map(NativeSession::status)
+        && status.recording
+    {
+        return status;
     }
     lock_web_recorder(&state)
         .as_ref()
@@ -286,6 +309,10 @@ pub struct WebRecordingStart {
 }
 
 #[tauri::command]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Tauri commands expose each option as its own argument for the webview"
+)]
 pub fn start_web_recording(
     state: State<'_, AppState>,
     source: CaptureSource,
@@ -436,9 +463,9 @@ fn persist_recording(
     recordings_dir: &Path,
 ) -> Result<RecordingDetail, String> {
     let dir = recordings_dir.join(&meta.id);
-    // The FilmCraft project is an image-sequence document, so video recordings
-    // (native MP4) only get the sidecar; the editor reads the movie directly.
-    if meta.frames.is_empty() {
+    // Both frame-sequence recordings and native MP4 recordings become real FilmCraft projects:
+    // the adapter references the movie file for native recordings.
+    if meta.frames.is_empty() && meta.video.is_none() {
         meta.project_path = None;
     } else {
         let project =
@@ -608,7 +635,7 @@ pub fn export_recording_srt(state: State<'_, AppState>, id: String) -> Result<St
 
 fn rebuild(dir: &Path, meta: &mut RecordingMeta) -> Result<RecordingDetail, String> {
     curiorec_capture::write_meta(dir, meta).map_err(|error| error.to_string())?;
-    if meta.frames.is_empty() {
+    if meta.frames.is_empty() && meta.video.is_none() {
         meta.project_path = None;
     } else {
         let project =

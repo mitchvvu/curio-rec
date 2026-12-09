@@ -4,6 +4,7 @@ import {
   assetUrl,
   DEFAULT_AUTO_ZOOM,
   DEFAULT_CURSOR_OVERLAY,
+  getCaptureCapabilities,
   isDesktop,
   listCameras,
   listMicrophones,
@@ -67,6 +68,8 @@ export function RecordView({
   const [micEnabled, setMicEnabled] = useState(false);
   const [micDevice, setMicDevice] = useState("");
   const [micLoading, setMicLoading] = useState(true);
+  const [systemAudioSupported, setSystemAudioSupported] = useState(false);
+  const [systemAudioEnabled, setSystemAudioEnabled] = useState(false);
   const [delay, setDelay] = useState<number>(0);
   const [delayMenu, setDelayMenu] = useState(false);
   const [optionsOpen, setOptionsOpen] = useState(false);
@@ -105,6 +108,12 @@ export function RecordView({
       })
       .catch(() => setMicrophones([]))
       .finally(() => setMicLoading(false));
+    void getCaptureCapabilities()
+      .then((capabilities) => {
+        setSystemAudioSupported(capabilities.systemAudio);
+        setSystemAudioEnabled(capabilities.systemAudio);
+      })
+      .catch(() => setSystemAudioSupported(false));
   }, []);
 
   useEffect(() => {
@@ -150,10 +159,6 @@ export function RecordView({
       setError(t("record.chooseSource"));
       return;
     }
-    if (selected.kind === "window") {
-      setError(t("record.windowNativeUnsupported"));
-      return;
-    }
     if (cameraEnabled && !cameraDevice) {
       setError(t("record.cameraMissing"));
       return;
@@ -175,6 +180,7 @@ export function RecordView({
       cursorOverlay: { ...DEFAULT_CURSOR_OVERLAY, enabled: cursorOverlay },
       camera: cameraEnabled ? cameraDevice : null,
       microphone: micEnabled ? micDevice : null,
+      systemAudio: systemAudioSupported && systemAudioEnabled,
     };
     try {
       const next = isDesktop
@@ -399,7 +405,8 @@ export function RecordView({
               <div><span>{t("record.cursorLabel")}</span><strong>{cursorOverlay ? t("record.cursorMode.overlay") : captureCursor ? t("record.cursorMode.track") : t("record.cursorMode.none")}</strong></div>
               <div><span>{t("record.cameraLabel")}</span><strong>{cameraEnabled ? cameraDevice || t("record.cameraNone") : t("record.cameraOff")}</strong></div>
               <div><span>{t("record.micLabel")}</span><strong>{micEnabled ? micDevice || t("record.micNone") : t("record.micOff")}</strong></div>
-              <div><span>{t("record.output")}</span><strong>WebM + FilmCraft .fcproj</strong></div>
+              <div><span>{t("record.systemAudioLabel")}</span><strong>{!systemAudioSupported ? t("record.systemAudioUnsupported") : systemAudioEnabled ? t("record.systemAudioOn") : t("record.systemAudioOff")}</strong></div>
+              <div><span>{t("record.output")}</span><strong>{t("record.outputFiles")}</strong></div>
             </div>
             {error && (
               <div className="inline-error compact">
@@ -476,6 +483,16 @@ export function RecordView({
                   label={cursorOverlay ? t("record.cursorOverlayOn") : t("record.cursorOverlayOff")}
                 />
               </div>
+              {systemAudioSupported && (
+                <div className="setting-block">
+                  <span className="setting-label">{t("record.systemAudioLabel")}</span>
+                  <Switch
+                    checked={systemAudioEnabled}
+                    onChange={setSystemAudioEnabled}
+                    label={systemAudioEnabled ? t("record.systemAudioOn") : t("record.systemAudioOff")}
+                  />
+                </div>
+              )}
               <div className="setting-block">
                 <span className="setting-label">{t("record.cameraLabel")}</span>
                 <select
@@ -552,6 +569,17 @@ export function RecordView({
           >
             <Icon name="audio" size={17} />
             {micEnabled && <span className="dock-dot" />}
+          </button>
+          <button
+            type="button"
+            className={`dock-toggle ${systemAudioEnabled ? "is-on" : ""}`}
+            onClick={() => setSystemAudioEnabled((value) => !value)}
+            disabled={status.recording || countdownLeft !== null || !systemAudioSupported}
+            title={systemAudioEnabled ? t("record.dock.systemAudioOn") : t("record.dock.systemAudioOff")}
+            aria-pressed={systemAudioEnabled}
+          >
+            <Icon name="speaker" size={17} />
+            {systemAudioEnabled && <span className="dock-dot" />}
           </button>
           <button
             type="button"

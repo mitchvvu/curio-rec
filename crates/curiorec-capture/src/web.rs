@@ -20,7 +20,7 @@ use curiorec_effects::{AutoZoomConfig, CursorOverlayConfig, CursorSample};
 use crate::camera::{CameraCapture, CameraRecorder};
 use crate::cursor::{self, PointerBounds};
 use crate::microphone::{MicrophoneCapture, MicrophoneRecorder};
-use crate::recorder::{output_size, RecorderStatus};
+use crate::recorder::{RecorderStatus, output_size};
 use crate::sources::CaptureSource;
 use crate::{CaptureError, CapturedFrame, RecordingMeta, Result};
 
@@ -298,11 +298,12 @@ impl WebRecorder {
             fps: self.fps,
             started_at: self.started_at.clone(),
             duration_ms,
+            video_offset_ms: 0,
             video: None,
             frames,
             cursor,
-            auto_zoom: self.auto_zoom.clone(),
-            cursor_overlay: self.cursor_overlay.clone(),
+            auto_zoom: self.auto_zoom,
+            cursor_overlay: self.cursor_overlay,
             camera: self.camera_capture.take().map(|mut capture| {
                 capture.offset_ms = capture.offset_ms.saturating_sub(self.video_offset_ms);
                 capture
@@ -311,6 +312,7 @@ impl WebRecorder {
                 capture.offset_ms = capture.offset_ms.saturating_sub(self.video_offset_ms);
                 capture
             }),
+            system_audio: None,
             camera_overlay: curiorec_effects::CameraOverlayConfig::default(),
             background: curiorec_effects::BackgroundConfig::default(),
             subtitles: Vec::new(),

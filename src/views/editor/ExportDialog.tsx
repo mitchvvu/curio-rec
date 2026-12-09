@@ -12,6 +12,7 @@ import { Icon } from "../../components/Icons";
 const formats: { id: ExportFormat; title: MessageKey; description: MessageKey; icon: "film" | "editor" | "play" | "export" }[] = [
   { id: "mp4", title: "export.mp4", description: "export.mp4Desc", icon: "play" },
   { id: "fcproj", title: "export.fcproj", description: "export.fcprojDesc", icon: "film" },
+  { id: "xml", title: "export.xml", description: "export.xmlDesc", icon: "editor" },
   { id: "otio", title: "export.otio", description: "export.otioDesc", icon: "editor" },
   { id: "srt", title: "export.srt", description: "export.srtDesc", icon: "editor" },
   { id: "gif", title: "export.gif", description: "export.gifDesc", icon: "export" },
@@ -77,6 +78,8 @@ export function ExportDialog({
         return t("export.writingOtio");
       case "Writing SRT subtitles…":
         return t("export.writingSrt");
+      case "Writing Final Cut Pro 7 XML…":
+        return t("export.writingXmeml");
       case "Rendering zoom and cursor…":
         return t("export.rendering");
       case "Encoding video…":
@@ -175,6 +178,13 @@ export function ExportDialog({
               <span className="progress-fill" style={{ width: `${Math.max(2, Math.min(100, status.progress))}%` }} />
             </div>
             <div className="export-progress-message">{status.error ?? statusText(status.message)}</div>
+            {status.notes && status.notes.length > 0 && (
+              <ul className="export-notes">
+                {status.notes.map((note, index) => (
+                  <li key={index}>{note}</li>
+                ))}
+              </ul>
+            )}
             {status.outputPath && (
               <button type="button" className="mini-button" onClick={() => onReveal(status.outputPath)}>
                 <Icon name="folder" size={14} /> {t("export.showFile")}

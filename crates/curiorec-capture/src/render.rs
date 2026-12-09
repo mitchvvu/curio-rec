@@ -34,11 +34,9 @@ pub fn render_export_frames(
 
     let segments = match &meta.zoom_segments {
         Some(manual) => manual.clone(),
-        None => plan_zoom_segments_with_duration(
-            &meta.cursor,
-            &meta.auto_zoom,
-            meta.full_duration_ms(),
-        ),
+        None => {
+            plan_zoom_segments_with_duration(&meta.cursor, &meta.auto_zoom, meta.full_duration_ms())
+        }
     };
     let overlay = CursorOverlayConfig {
         enabled: include_effects && meta.cursor_overlay.enabled,
@@ -118,13 +116,7 @@ pub fn render_export_frames(
             if let Some(cursor) =
                 cursor_at(&meta.cursor, frame.t_ms, &overlay).filter(|cursor| cursor.visible)
             {
-                let view = crop_rect(
-                    width,
-                    height,
-                    camera.zoom,
-                    camera.center_x,
-                    camera.center_y,
-                );
+                let view = crop_rect(width, height, camera.zoom, camera.center_x, camera.center_y);
                 let scale_x = f64::from(content_w) / f64::from(view.2.max(1));
                 let scale_y = f64::from(content_h) / f64::from(view.3.max(1));
                 let x = (cursor.x * f64::from(width) - f64::from(view.0)) * scale_x + offset_x;
@@ -338,12 +330,8 @@ fn draw_camera_bubble(
         CameraCorner::BottomLeft | CameraCorner::BottomRight => height - margin - diameter,
     };
 
-    let mut bubble = image::imageops::resize(
-        &frame,
-        size,
-        size,
-        image::imageops::FilterType::Triangle,
-    );
+    let mut bubble =
+        image::imageops::resize(&frame, size, size, image::imageops::FilterType::Triangle);
     let shape_radius = match config.shape {
         CameraShape::Circle => size as f64 / 2.0,
         CameraShape::Rounded => config.radius * size as f64,
@@ -463,8 +451,8 @@ fn draw_click_effect(
             let outer = base * 0.9 * grow * scale;
             let color = [r, g, b, (strength * opacity * 255.0) as u8];
             for index in 0..10 {
-                let angle = -std::f64::consts::FRAC_PI_2
-                    + index as f64 * std::f64::consts::TAU / 10.0;
+                let angle =
+                    -std::f64::consts::FRAC_PI_2 + index as f64 * std::f64::consts::TAU / 10.0;
                 let (sin, cos) = angle.sin_cos();
                 let start = (cx + cos * inner, cy + sin * inner);
                 let end = (cx + cos * outer, cy + sin * outer);
@@ -504,7 +492,7 @@ fn fill_polygon(image: &mut RgbaImage, points: &[(f64, f64)], color: [u8; 4]) {
             }
         }
         intersections.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        for pair in intersections.chunks_exact(2) {
+        for pair in intersections.as_chunks::<2>().0 {
             let start = pair[0].ceil().max(0.0) as u32;
             let end = pair[1].floor().min(f64::from(image.width()) - 1.0).max(0.0) as u32;
             for x in start..=end {
@@ -514,12 +502,7 @@ fn fill_polygon(image: &mut RgbaImage, points: &[(f64, f64)], color: [u8; 4]) {
     }
 }
 
-fn stroke_polyline(
-    image: &mut RgbaImage,
-    points: &[(f64, f64)],
-    width: f64,
-    color: [u8; 4],
-) {
+fn stroke_polyline(image: &mut RgbaImage, points: &[(f64, f64)], width: f64, color: [u8; 4]) {
     for index in 0..points.len() {
         let start = points[index];
         let end = points[(index + 1) % points.len()];
@@ -540,7 +523,13 @@ fn draw_thick_line(
     let steps = (length / (width * 0.35).max(0.8)).ceil().max(1.0) as u32;
     for step in 0..=steps {
         let t = step as f64 / steps as f64;
-        draw_disc(image, start.0 + dx * t, start.1 + dy * t, width / 2.0, color);
+        draw_disc(
+            image,
+            start.0 + dx * t,
+            start.1 + dy * t,
+            width / 2.0,
+            color,
+        );
     }
 }
 
@@ -580,6 +569,32 @@ fn draw_ring(image: &mut RgbaImage, cx: f64, cy: f64, radius: f64, thickness: f6
     }
 }
 
+/// Alpha-blend one pixel (shared by the polygon and stroke helpers).
+fn blend(image: &mut RgbaImage, x: u32, y: u32, color: [u8; 4]) {
+    if x >= image.width() || y >= image.height() {
+        return;
+    }
+    let alpha = u16::from(color[3]);
+    if alpha == 0 {
+        return;
+    }
+    let pixel = image.get_pixel(x, y);
+    let a = 255 - alpha;
+    let mix = |foreground: u8, background: u8| -> u8 {
+        ((u16::from(foreground) * alpha + u16::from(background) * a) / 255).min(255) as u8
+    };
+    image.put_pixel(
+        x,
+        y,
+        Rgba([
+            mix(color[0], pixel[0]),
+            mix(color[1], pixel[1]),
+            mix(color[2], pixel[2]),
+            pixel[3].max(color[3]),
+        ]),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -591,7 +606,7 @@ mod tests {
 
     #[test]
     fn renders_background_inset_and_camera_bubble() {
-        let dir = std::env::temp_dir().join("curiorec-render-test");
+        let dir = crate::scratch_dir("curiorec-render-test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("frames")).unwrap();
         std::fs::create_dir_all(dir.join("camera")).unwrap();
@@ -624,6 +639,7 @@ mod tests {
             fps: 30,
             started_at: "2026-01-01T00:00:00Z".into(),
             duration_ms: 66,
+            video_offset_ms: 0,
             video: None,
             frames: (0..2)
                 .map(|index| CapturedFrame {
@@ -651,6 +667,7 @@ mod tests {
                 offset_ms: 0,
             }),
             microphone: None,
+            system_audio: None,
             camera_overlay: CameraOverlayConfig {
                 corner: CameraCorner::TopRight,
                 shape: CameraShape::Rounded,
@@ -677,29 +694,4 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
-
-fn blend(image: &mut RgbaImage, x: u32, y: u32, color: [u8; 4]) {
-    if x >= image.width() || y >= image.height() {
-        return;
-    }
-    let alpha = u16::from(color[3]);
-    if alpha == 0 {
-        return;
-    }
-    let pixel = image.get_pixel(x, y);
-    let a = 255 - alpha;
-    let mix = |foreground: u8, background: u8| -> u8 {
-        ((u16::from(foreground) * alpha + u16::from(background) * a) / 255).min(255) as u8
-    };
-    image.put_pixel(
-        x,
-        y,
-        Rgba([
-            mix(color[0], pixel[0]),
-            mix(color[1], pixel[1]),
-            mix(color[2], pixel[2]),
-            pixel[3].max(color[3]),
-        ]),
-    );
 }

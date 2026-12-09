@@ -5,15 +5,21 @@
 
 use std::{thread, time::Duration};
 
-use curiorec_capture::{sources::list_sources, VideoFileConfig, VideoFileRecorder};
+use curiorec_capture::{VideoFileConfig, VideoFileRecorder, sources::list_sources};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let index: usize = args.next().map(|value| value.parse()).transpose()?.unwrap_or(0);
-    let seconds: u64 = args.next().map(|value| value.parse()).transpose()?.unwrap_or(10);
-    let output = args
+    let index: usize = args
         .next()
-        .unwrap_or_else(|| "native-test.mp4".to_string());
+        .map(|value| value.parse())
+        .transpose()?
+        .unwrap_or(0);
+    let seconds: u64 = args
+        .next()
+        .map(|value| value.parse())
+        .transpose()?
+        .unwrap_or(10);
+    let output = args.next().unwrap_or_else(|| "native-test.mp4".to_string());
 
     let sources = list_sources(false, false)?;
     if sources.is_empty() {
@@ -30,15 +36,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let source = sources
-        .get(index)
-        .ok_or("monitor index is out of range")?;
+    let source = sources.get(index).ok_or("monitor index is out of range")?;
     let mut config = VideoFileConfig::new(source.id.clone(), &output);
     config.fps = 30;
-    println!(
-        "recording {} for {seconds}s -> {output}",
-        source.id
-    );
+    println!("recording {} for {seconds}s -> {output}", source.id);
 
     let recorder = VideoFileRecorder::start(config)?;
     for _ in 0..seconds {

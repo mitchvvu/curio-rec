@@ -60,3 +60,4 @@ filmcraft-geom = { path = "engine/crates/geom" }
 filmcraft-media = { path = "engine/crates/media" }
 filmcraft-format = { path = "engine/crates/format" }
 filmcraft-color = { path = "engine/crates/color" }
+filmcraft-interchange = { path = "engine/crates/interchange" }

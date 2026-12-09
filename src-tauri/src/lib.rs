@@ -3,8 +3,8 @@ mod export;
 
 use std::sync::Mutex;
 
-use tauri::webview::{PermissionKind, PermissionResponse};
 use tauri::Manager;
+use tauri::webview::{PermissionKind, PermissionResponse};
 
 use commands::AppState;
 
@@ -62,6 +62,7 @@ pub fn run() {
         .setup(setup_app)
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
+            commands::capture_capabilities,
             commands::list_capture_sources,
             commands::list_cameras,
             commands::list_microphones,

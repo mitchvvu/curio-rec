@@ -4,6 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Screen and window capture plus cursor sampling for CurioRec"
+build = "build.rs"
+
+[features]
+# Type-check the macOS ScreenCaptureKit wrapper on a non-macOS host. The Objective-C shim is not
+# built and the extern symbols are unresolved, so only `cargo check` is meaningful; never enable
+# this in a build that links.
+macos-check = []
 
 [dependencies]
 serde = { workspace = true }
@@ -19,9 +26,32 @@ chrono = { workspace = true }
 curiorec-effects = { workspace = true }
 xcap = "0.9.11"
 
+[build-dependencies]
+cc = "1.13"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
 ] }
+windows = { version = "0.62", features = [
+    "Foundation",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = { version = "0.62" }

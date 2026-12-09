@@ -4,8 +4,8 @@
 //! output size. Only Windows has a native implementation today; elsewhere recording continues
 //! without a cursor track.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -97,8 +97,7 @@ where
             if let Some(reading) = read_pointer(bounds) {
                 let moved = last
                     .map(|prev| {
-                        (prev.x - reading.x).abs() > 0.0005
-                            || (prev.y - reading.y).abs() > 0.0005
+                        (prev.x - reading.x).abs() > 0.0005 || (prev.y - reading.y).abs() > 0.0005
                     })
                     .unwrap_or(true);
                 let changed = last

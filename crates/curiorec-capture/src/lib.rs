@@ -4,7 +4,7 @@
 //! self-describing data (a frame sequence, a cursor track and the effect settings) that the
 //! adapter turns into a native FilmCraft project.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -13,16 +13,19 @@ pub mod camera;
 pub mod cursor;
 pub mod microphone;
 pub mod native_video;
+pub mod platform;
 pub mod recorder;
 pub mod render;
 pub mod session;
 pub mod sources;
 pub mod srt;
+pub mod wav;
 pub mod web;
 
 pub use camera::{CameraCapture, CameraRecorder};
 pub use microphone::{MicrophoneCapture, MicrophoneRecorder};
 pub use native_video::{VideoFile, VideoFileConfig, VideoFileRecorder};
+pub use platform::{SystemAudioRecorder, VideoCapture, system_audio_supported};
 pub use recorder::{Recorder, RecorderStatus, RecordingConfig};
 pub use session::NativeSession;
 pub use sources::{CaptureSource, SourceKind};
@@ -66,6 +69,19 @@ pub struct CapturedFrame {
     pub file: String,
 }
 
+/// The system-audio (loopback) track captured beside the screen.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemAudioCapture {
+    pub device: String,
+    /// File name inside the recording directory.
+    pub file: String,
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub offset_ms: u64,
+    pub duration_ms: u64,
+}
+
 /// Everything needed to reopen, preview and convert a recording.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -78,6 +94,10 @@ pub struct RecordingMeta {
     pub fps: u32,
     pub started_at: String,
     pub duration_ms: u64,
+    /// Time from the session start to the first screen frame. Side-track `offset_ms` values are
+    /// relative to the session start, so this is what turns them into video-relative positions.
+    #[serde(default)]
+    pub video_offset_ms: u64,
     /// Screen video file (relative to the recording dir, e.g. `screen.mp4`).
     /// Native recordings keep the video and leave `frames` empty; legacy
     /// recordings have a frame sequence and no `video`.
@@ -93,6 +113,9 @@ pub struct RecordingMeta {
     /// Microphone track captured beside the screen frames.
     #[serde(default)]
     pub microphone: Option<MicrophoneCapture>,
+    /// System-audio (desktop loopback) track captured beside the screen frames.
+    #[serde(default)]
+    pub system_audio: Option<SystemAudioCapture>,
     #[serde(default)]
     pub camera_overlay: curiorec_effects::CameraOverlayConfig,
     #[serde(default)]
@@ -194,6 +217,8 @@ impl From<&RecordingMeta> for RecordingSummary {
                 let (start, end) = meta.frame_range();
                 let saved = end.saturating_sub(start);
                 if saved == 0 {
+                    // Native recordings have no frame files; report the frame count the movie
+                    // actually contains so the library does not show "0 frames".
                     ((meta.duration_ms as f64 / 1000.0) * f64::from(meta.fps.max(1))).round()
                         as usize
                 } else {
@@ -227,6 +252,20 @@ pub fn write_meta(dir: &std::path::Path, meta: &RecordingMeta) -> Result<()> {
 
 pub fn frame_path(dir: &std::path::Path, file: &str) -> PathBuf {
     dir.join("frames").join(file)
+}
+
+/// A clean directory under the workspace `target/` for tests and examples.
+///
+/// `std::env::temp_dir()` is not reliably writable inside the harness sandbox, and the workspace is
+/// always writable, so fixtures live next to the build output instead.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn scratch_dir(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/test-tmp")
+        .join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create the scratch directory");
+    dir
 }
 
 /// Every finished recording under `root`, newest first. Directories without a readable
